@@ -30,9 +30,10 @@ if unset; generates a CA there on first run).
 
 Five independently-testable components, one package each:
 
-- **`internal/config`** — parses `config.yaml` (once, at startup) and
-  `rules.yaml` (initial load; polling is done elsewhere). Pure types +
-  loading, no runtime behavior.
+- **`internal/config`** — parses `rules.yaml` (initial load; polling is
+  done elsewhere). Pure types + loading, no runtime behavior. Proxy-level
+  settings (listen address, CA paths, upstream trust, reload interval) are
+  CLI flags parsed in `cmd/traject/main.go`, not config here.
 - **`internal/rules`** — `RuleEngine` holds the compiled rule set behind
   `atomic.Pointer[RuleSet]`: an ordered slice of compiled rules, each
   matching on protocol/host/path/methods (any dimension may be omitted to
@@ -61,12 +62,12 @@ Five independently-testable components, one package each:
   hijacked CONNECT tunnels in a registry so shutdown can force-close them
   (they're invisible to `http.Server.Shutdown`). `logging.go` emits the
   structured per-request JSON log line.
-- **`cmd/traject`** — `main.go` parses `TRAJECT_DATA_DIR`/signals and calls
-  `run.go`'s `Run(ctx, dataDir, logger, listenAddrOverride, ready)`, which
+- **`cmd/traject`** — `main.go` parses CLI flags (listen address, CA
+  paths, upstream CA dir, reload interval) plus `TRAJECT_DATA_DIR`/signals,
+  and calls `run.go`'s `Run(ctx, dataDir, logger, opts, ready)`, which
   wires all of the above together, starts the rules-reload goroutine, and
-  owns the two-phase shutdown (see below). The `listenAddrOverride`/`ready`
-  params exist so `run_test.go` can start a real instance on an ephemeral
-  port in-process.
+  owns the two-phase shutdown (see below). The `ready` param exists so
+  `run_test.go` can start a real instance on an ephemeral port in-process.
 
 **Data flow:** `Listener → Handler → RuleEngine.Lookup(proto, host, path,
 method) → allow: inject request headers → strip hop-by-hop headers →

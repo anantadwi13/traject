@@ -15,6 +15,15 @@ go build -o traject ./cmd/traject
 TRAJECT_DATA_DIR=~/.traject ./traject
 ```
 
+Flags (all optional):
+```
+-listen-addr string                  address the proxy listens on (default ":8080")
+-ca-cert-file string                 path to the CA certificate (default: {data_dir}/ca.crt)
+-ca-key-file string                  path to the CA private key (default: {data_dir}/ca.key)
+-upstream-ca-dir string               directory of extra PEM CA certs trusted for upstream connections
+-reload-interval-seconds int         how often rules.yaml is polled for changes (default 5)
+```
+
 Or, to build `traject` plus the e2e-test-support binaries
 (`e2e/cmd/echoserver`, `e2e/cmd/gentestcert`) in one step:
 ```bash
@@ -27,16 +36,10 @@ inside it if one doesn't already exist.
 
 ## Configuration
 
-`{data_dir}/config.yaml` (read once at startup):
-```yaml
-listen_addr: ":8080"
-ca_cert_file: ""              # optional override; default: {data_dir}/ca.crt
-ca_key_file: ""                # optional override; default: {data_dir}/ca.key
-upstream_ca_dir: ""            # optional; extra trusted CAs for verifying upstream TLS
-reload_interval_seconds: 5     # how often rules.yaml is polled for changes
-```
+Proxy-level settings (listen address, CA paths, upstream trust, reload
+interval) are set via the CLI flags above.
 
-`{data_dir}/rules.yaml` (hot-reloaded, polled every `reload_interval_seconds`):
+`{data_dir}/rules.yaml` (hot-reloaded, polled every `-reload-interval-seconds`):
 ```yaml
 default_action: allow           # optional; "allow" (default) or "reject" for unmatched requests
 
@@ -85,7 +88,7 @@ can have traject attach your secrets to their own requests to any host
 matching a configured rule.
 
 - **Bind it to a trusted interface and firewall it.** The default
-  `listen_addr: ":8080"` binds *all* interfaces. Set `listen_addr` to a
+  `-listen-addr ":8080"` binds *all* interfaces. Set `-listen-addr` to a
   specific private address (e.g. `127.0.0.1:8080` for local-only use, or
   a private-network address), and restrict access to just the client
   machines that are supposed to use the proxy. Never expose traject on a

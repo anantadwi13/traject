@@ -31,7 +31,7 @@ func TestRun_GeneratesCAAndShutsDownGracefully(t *testing.T) {
 	ready := make(chan string, 1)
 	runDone := make(chan error, 1)
 	go func() {
-		runDone <- Run(ctx, dataDir, logger, "127.0.0.1:0", ready)
+		runDone <- Run(ctx, dataDir, logger, Options{ListenAddr: "127.0.0.1:0"}, ready)
 	}()
 
 	select {
@@ -82,10 +82,6 @@ func TestRun_CONNECTTunnelSurvivesServerTimeouts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(upstreamCADir, "upstream.crt"), certPEM, 0o644); err != nil {
 		t.Fatalf("write upstream CA: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "config.yaml"),
-		[]byte("upstream_ca_dir: \""+upstreamCADir+"\"\n"), 0o644); err != nil {
-		t.Fatalf("write config.yaml: %v", err)
-	}
 	rulesYAML := "rules:\n  - match:\n      host: \"" + upstreamHost + "\"\n    inject:\n      request:\n        headers:\n          X-Api-Key: \"rule-value\"\n"
 	if err := os.WriteFile(filepath.Join(dataDir, "rules.yaml"), []byte(rulesYAML), 0o644); err != nil {
 		t.Fatalf("write rules.yaml: %v", err)
@@ -96,7 +92,8 @@ func TestRun_CONNECTTunnelSurvivesServerTimeouts(t *testing.T) {
 	t.Cleanup(cancel)
 
 	ready := make(chan string, 1)
-	go func() { _ = Run(ctx, dataDir, logger, "127.0.0.1:0", ready) }()
+	opts := Options{ListenAddr: "127.0.0.1:0", UpstreamCADir: upstreamCADir}
+	go func() { _ = Run(ctx, dataDir, logger, opts, ready) }()
 
 	var addr string
 	select {
@@ -164,7 +161,7 @@ func TestRun_ShutdownDrainsInFlightRequest(t *testing.T) {
 
 	ready := make(chan string, 1)
 	runDone := make(chan error, 1)
-	go func() { runDone <- Run(ctx, dataDir, logger, "127.0.0.1:0", ready) }()
+	go func() { runDone <- Run(ctx, dataDir, logger, Options{ListenAddr: "127.0.0.1:0"}, ready) }()
 
 	var addr string
 	select {
@@ -247,7 +244,7 @@ func TestRun_InjectsHeadersEndToEnd(t *testing.T) {
 	t.Cleanup(cancel)
 
 	ready := make(chan string, 1)
-	go func() { _ = Run(ctx, dataDir, logger, "127.0.0.1:0", ready) }()
+	go func() { _ = Run(ctx, dataDir, logger, Options{ListenAddr: "127.0.0.1:0"}, ready) }()
 
 	var addr string
 	select {
