@@ -1,0 +1,6 @@
+/traject
+/echoserver
+/gentestcert
+*.test
+*.out
+.DS_Store
