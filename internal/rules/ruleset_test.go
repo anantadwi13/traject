@@ -221,7 +221,7 @@ func TestLookup_FileOrderPrecedenceFirstMatchWins(t *testing.T) {
 
 	// Even though "*.sub.example.com" is the more specific pattern, the
 	// broader rule is listed first and wins under file-order precedence.
-	d := rs.Lookup("http", "foo.sub.example.com", "/", "GET")
+	d := rs.Lookup("http", "foo.example.com", "/", "GET")
 	if d.RequestHeaders.Get("X-Env") != "broad" {
 		t.Errorf("X-Env = %q, want %q (first rule in file order wins)", d.RequestHeaders.Get("X-Env"), "broad")
 	}

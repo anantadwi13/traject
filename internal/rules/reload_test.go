@@ -38,31 +38,31 @@ func mustCompile(t *testing.T, raw *config.RawRules) *RuleSet {
 func TestReloadOnce_PicksUpChangedFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rules.yaml")
-	writeRules(t, path, "rules:\n  - match: \"api.internal.com\"\n    headers:\n      X-Env: \"v1\"\n")
+	writeRules(t, path, "rules:\n  - match:\n      host: \"api.internal.com\"\n    inject:\n      request:\n        headers:\n          X-Env: \"v1\"\n")
 
 	engine := NewEngine(mustCompile(t, nil))
 	lastMod := reloadOnce(engine, path, time.Time{}, discardLogger())
 
-	headers, _, ok := engine.Lookup("api.internal.com")
-	if !ok || headers.Get("X-Env") != "v1" {
-		t.Fatalf("after first reload: headers=%v ok=%v", headers, ok)
+	d := engine.Lookup("http", "api.internal.com", "/", "GET")
+	if d.RequestHeaders.Get("X-Env") != "v1" {
+		t.Fatalf("after first reload: decision=%+v", d)
 	}
 
 	time.Sleep(10 * time.Millisecond) // ensure the new mtime is strictly later
-	writeRules(t, path, "rules:\n  - match: \"api.internal.com\"\n    headers:\n      X-Env: \"v2\"\n")
+	writeRules(t, path, "rules:\n  - match:\n      host: \"api.internal.com\"\n    inject:\n      request:\n        headers:\n          X-Env: \"v2\"\n")
 
 	reloadOnce(engine, path, lastMod, discardLogger())
 
-	headers, _, ok = engine.Lookup("api.internal.com")
-	if !ok || headers.Get("X-Env") != "v2" {
-		t.Fatalf("after second reload: headers=%v ok=%v, want v2", headers, ok)
+	d = engine.Lookup("http", "api.internal.com", "/", "GET")
+	if d.RequestHeaders.Get("X-Env") != "v2" {
+		t.Fatalf("after second reload: decision=%+v, want v2", d)
 	}
 }
 
 func TestReloadOnce_InvalidYAMLKeepsPreviousRuleSet(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rules.yaml")
-	writeRules(t, path, "rules:\n  - match: \"api.internal.com\"\n    headers:\n      X-Env: \"v1\"\n")
+	writeRules(t, path, "rules:\n  - match:\n      host: \"api.internal.com\"\n    inject:\n      request:\n        headers:\n          X-Env: \"v1\"\n")
 
 	engine := NewEngine(mustCompile(t, nil))
 	lastMod := reloadOnce(engine, path, time.Time{}, discardLogger())
@@ -72,9 +72,9 @@ func TestReloadOnce_InvalidYAMLKeepsPreviousRuleSet(t *testing.T) {
 
 	reloadOnce(engine, path, lastMod, discardLogger())
 
-	headers, _, ok := engine.Lookup("api.internal.com")
-	if !ok || headers.Get("X-Env") != "v1" {
-		t.Fatalf("after invalid reload: headers=%v ok=%v, want unchanged v1", headers, ok)
+	d := engine.Lookup("http", "api.internal.com", "/", "GET")
+	if d.RequestHeaders.Get("X-Env") != "v1" {
+		t.Fatalf("after invalid reload: decision=%+v, want unchanged v1", d)
 	}
 }
 
