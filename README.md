@@ -33,7 +33,7 @@ reload_interval_seconds: 5     # how often rules.yaml is polled for changes
 `{data_dir}/rules.yaml` (hot-reloaded, polled every `reload_interval_seconds`):
 ```yaml
 rules:
-  - match: "*.example.com"      # single-level wildcard subdomain match
+  - match: "*.example.com"      # wildcard subdomain match (any depth)
     headers:
       X-Api-Key: "abc123"
   - match: "api.internal.com"   # exact hostname match
