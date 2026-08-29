@@ -86,7 +86,7 @@ func TestRun_CONNECTTunnelSurvivesServerTimeouts(t *testing.T) {
 		[]byte("upstream_ca_dir: \""+upstreamCADir+"\"\n"), 0o644); err != nil {
 		t.Fatalf("write config.yaml: %v", err)
 	}
-	rulesYAML := "rules:\n  - match: \"" + upstreamHost + "\"\n    headers:\n      X-Api-Key: \"rule-value\"\n"
+	rulesYAML := "rules:\n  - match:\n      host: \"" + upstreamHost + "\"\n    inject:\n      request:\n        headers:\n          X-Api-Key: \"rule-value\"\n"
 	if err := os.WriteFile(filepath.Join(dataDir, "rules.yaml"), []byte(rulesYAML), 0o644); err != nil {
 		t.Fatalf("write rules.yaml: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestRun_InjectsHeadersEndToEnd(t *testing.T) {
 	}
 
 	dataDir := t.TempDir()
-	rulesYAML := "rules:\n  - match: \"" + upstreamHost + "\"\n    headers:\n      X-Api-Key: \"rule-value\"\n"
+	rulesYAML := "rules:\n  - match:\n      host: \"" + upstreamHost + "\"\n    inject:\n      request:\n        headers:\n          X-Api-Key: \"rule-value\"\n"
 	if err := os.WriteFile(filepath.Join(dataDir, "rules.yaml"), []byte(rulesYAML), 0o644); err != nil {
 		t.Fatalf("write rules.yaml: %v", err)
 	}

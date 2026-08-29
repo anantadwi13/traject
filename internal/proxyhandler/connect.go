@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/anantadwi13/traject/internal/rules"
 )
 
 // tunnelIdleTimeout bounds how long an established CONNECT tunnel may
@@ -108,10 +110,31 @@ func ensurePort(hostport, defaultPort string) string {
 func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hostname, upstreamAddr string) bool {
 	start := time.Now()
 
-	headers, pattern, matched := h.Rules.Lookup(hostname)
-	if matched {
-		InjectHeaders(req, headers)
+	decision := h.Rules.Lookup("https", hostname, req.URL.Path, req.Method)
+
+	if decision.Action == rules.ActionReject {
+		// Drain and close the request body before responding: the tunnel
+		// is a raw byte stream this loop parses one HTTP request at a
+		// time, so if the client sent a body and we don't consume it, the
+		// next iteration's http.ReadRequest would desync mid-body instead
+		// of reading the next request line.
+		io.Copy(io.Discard, req.Body)
+		req.Body.Close()
+
+		LogRequest(h.Logger, RequestLog{
+			Method:      req.Method,
+			Scheme:      "https",
+			Host:        hostname,
+			MatchedRule: decision.Pattern,
+			Status:      http.StatusForbidden,
+			LatencyMs:   time.Since(start).Milliseconds(),
+			RemoteAddr:  req.RemoteAddr,
+		})
+		writeErrorResponse(clientConn, http.StatusForbidden)
+		return false
 	}
+
+	InjectHeaders(req.Header, decision.RequestHeaders)
 	StripHopByHopHeaders(req.Header)
 
 	req.URL.Scheme = "https"
@@ -129,6 +152,7 @@ func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hos
 	}
 	defer resp.Body.Close()
 
+	InjectHeaders(resp.Header, decision.ResponseHeaders)
 	StripHopByHopHeaders(resp.Header)
 
 	respCounter := &CountingReader{Reader: resp.Body}
@@ -142,7 +166,7 @@ func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hos
 		Method:        req.Method,
 		Scheme:        "https",
 		Host:          hostname,
-		MatchedRule:   pattern,
+		MatchedRule:   decision.Pattern,
 		Status:        resp.StatusCode,
 		LatencyMs:     time.Since(start).Milliseconds(),
 		RemoteAddr:    req.RemoteAddr,

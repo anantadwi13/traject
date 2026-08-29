@@ -59,7 +59,7 @@ func TestHandleConnect_InjectsHeadersThroughTunnel(t *testing.T) {
 	upstreamPool.AddCert(upstream.Certificate())
 
 	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
-		{Match: upstreamHost, Headers: map[string]string{"X-Api-Key": "rule-value"}},
+		{Match: config.Matcher{Host: upstreamHost}, Inject: requestInject(map[string]string{"X-Api-Key": "rule-value"})},
 	}})
 
 	h := &Handler{
@@ -215,7 +215,7 @@ func TestHandleConnect_KeepAliveServesSequentialRequestsOnOneTunnel(t *testing.T
 
 	upstreamHost := hostOnly(upstream.Listener.Addr().String())
 	client, connectCount, _ := newTunnelTestProxy(t, &config.RawRules{Rules: []config.RawRule{
-		{Match: upstreamHost, Headers: map[string]string{"X-Api-Key": "rule-value"}},
+		{Match: config.Matcher{Host: upstreamHost}, Inject: requestInject(map[string]string{"X-Api-Key": "rule-value"})},
 	}}, upstream.Certificate())
 
 	for _, path := range []string{"/one", "/two", "/three"} {
@@ -435,5 +435,107 @@ func TestHandleConnect_LogsRequestAndResponseByteCounts(t *testing.T) {
 		// pass
 	} else {
 		t.Errorf("response_bytes = %v, want %d", got, len(responseBody))
+	}
+}
+
+func TestHandleConnect_RejectRuleReturns403AndKeepsTunnelOpenForNextRequest(t *testing.T) {
+	var upstreamHits int
+	var mu sync.Mutex
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamHits++
+		mu.Unlock()
+		w.Write([]byte(r.URL.Path))
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreamHost := hostOnly(upstream.Listener.Addr().String())
+	client, connectCount, _ := newTunnelTestProxy(t, &config.RawRules{Rules: []config.RawRule{
+		{Match: config.Matcher{Host: upstreamHost, Path: "/admin"}, Action: "reject"},
+	}}, upstream.Certificate())
+
+	// The rejected request carries a body, so this also exercises draining
+	// it before the next keep-alive request is read off the same tunnel.
+	resp, err := client.Post(upstream.URL+"/admin", "text/plain", strings.NewReader("rejected-body"))
+	if err != nil {
+		t.Fatalf("client.Post(/admin): %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status for /admin = %d, want %d", resp.StatusCode, http.StatusForbidden)
+	}
+
+	resp, err = client.Get(upstream.URL + "/public")
+	if err != nil {
+		t.Fatalf("client.Get(/public): %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status for /public = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if string(body) != "/public" {
+		t.Errorf("body for /public = %q, want %q", body, "/public")
+	}
+
+	if got := connectCount.Load(); got != 1 {
+		t.Errorf("CONNECT count = %d, want 1: a rejected request must not close the tunnel", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if upstreamHits != 1 {
+		t.Errorf("upstream was hit %d times, want 1 (only the allowed /public request)", upstreamHits)
+	}
+}
+
+func TestHandleConnect_InjectsResponseHeaders(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreamHost := hostOnly(upstream.Listener.Addr().String())
+	testCA, err := ca.Generate()
+	if err != nil {
+		t.Fatalf("ca.Generate: %v", err)
+	}
+	upstreamPool := x509.NewCertPool()
+	upstreamPool.AddCert(upstream.Certificate())
+
+	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
+		{
+			Match: config.Matcher{Host: upstreamHost},
+			Inject: &config.InjectRule{
+				Response: &config.InjectSpec{Headers: map[string]string{"X-Served-By": "traject"}},
+			},
+		},
+	}})
+
+	h := &Handler{
+		Rules:     engine,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: upstreamPool}},
+		Leafs:     ca.NewLeafManager(testCA),
+		Tunnels:   NewTunnelRegistry(),
+		Logger:    discardLogger(),
+	}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+
+	clientPool := x509.NewCertPool()
+	clientPool.AddCert(testCA.Cert)
+	proxyURL, _ := url.Parse(proxySrv.URL)
+	client := &http.Client{Transport: &http.Transport{
+		Proxy:           http.ProxyURL(proxyURL),
+		TLSClientConfig: &tls.Config{RootCAs: clientPool},
+	}}
+
+	resp, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatalf("client.Do: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if got := resp.Header.Get("X-Served-By"); got != "traject" {
+		t.Errorf("X-Served-By = %q, want %q", got, "traject")
 	}
 }
