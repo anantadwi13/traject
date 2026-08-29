@@ -42,6 +42,26 @@ func TestLoadConfig_ParsesValuesAndAppliesDefaultsForOmitted(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_NonPositiveReloadIntervalFallsBackToDefault(t *testing.T) {
+	for _, value := range []string{"-1", "0"} {
+		t.Run(value, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			content := "listen_addr: \":9090\"\nreload_interval_seconds: " + value + "\n"
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.ReloadIntervalSeconds != DefaultReloadIntervalSeconds {
+				t.Errorf("ReloadIntervalSeconds = %d, want default %d", cfg.ReloadIntervalSeconds, DefaultReloadIntervalSeconds)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_InvalidYAMLReturnsError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")

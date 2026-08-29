@@ -9,8 +9,16 @@ import (
 	"time"
 )
 
+// tunnelIdleTimeout bounds how long an established CONNECT tunnel may
+// wait for a client request (the first one, or the next keep-alive one)
+// before the tunnel is torn down.
+const tunnelIdleTimeout = 90 * time.Second
+
 func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context() // tied to http.Server.BaseContext; canceled on shutdown
+	// Tied to http.Server.BaseContext, which is canceled once the graceful
+	// drain has finished (hijacked tunnels are outside that drain and are
+	// additionally force-closed via the tunnel registry).
+	ctx := r.Context()
 	hostname := hostOnly(r.Host)
 	// upstreamAddr keeps the CONNECT target's port (defaulting to 443 if
 	// somehow absent) — hostname alone would make RoundTrip default to
@@ -56,6 +64,12 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	reader := bufio.NewReader(tlsConn)
 	for {
+		// Bound how long the tunnel may sit waiting for the next request:
+		// a client that CONNECTs and then goes silent would otherwise park
+		// this goroutine, its file descriptor and its tunnel-registry
+		// entry forever.
+		tlsConn.SetReadDeadline(time.Now().Add(tunnelIdleTimeout))
+
 		req, err := http.ReadRequest(reader)
 		if err != nil {
 			if err != io.EOF {
@@ -63,6 +77,11 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		// The request line and headers are in; clear the deadline so
+		// streaming a large or slow request body isn't cut short by the
+		// idle timeout.
+		tlsConn.SetReadDeadline(time.Time{})
+
 		req.RemoteAddr = tlsConn.RemoteAddr().String()
 		req = req.WithContext(ctx) // so RoundTrip below honors server shutdown
 

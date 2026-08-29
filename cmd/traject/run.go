@@ -75,9 +75,23 @@ func Run(ctx context.Context, dataDir string, logger *slog.Logger, listenAddrOve
 
 	logger.Info("startup", "listen_addr", listenAddr, "data_dir", dataDir, "rule_count", ruleSet.Len())
 
+	// Clone DefaultTransport so the outbound side inherits its timeouts
+	// (30s dial, 10s TLS handshake, idle-conn and expect-continue
+	// timeouts) instead of dialing and handshaking with no deadline at
+	// all. Only the TLS trust store is overridden.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{RootCAs: upstreamPool}
+	// DefaultTransport enables HTTP/2, but the MITM tunnel writes upstream
+	// responses back to the client with http.Response.Write, which emits
+	// the response's own protocol version into an HTTP/1.1-only tunnel
+	// (ALPN is pinned to http/1.1 on the client-facing side). Keep the
+	// upstream side on HTTP/1.1 so the two ends stay in sync.
+	transport.ForceAttemptHTTP2 = false
+	transport.ResponseHeaderTimeout = 60 * time.Second
+
 	handler := &proxyhandler.Handler{
 		Rules:     engine,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: upstreamPool}},
+		Transport: transport,
 		Leafs:     ca.NewLeafManager(rootCA),
 		Tunnels:   proxyhandler.NewTunnelRegistry(),
 		Logger:    logger,
@@ -91,9 +105,28 @@ func Run(ctx context.Context, dataDir string, logger *slog.Logger, listenAddrOve
 		ready <- listener.Addr().String()
 	}
 
+	// The server gets its own context, deliberately NOT derived from the
+	// signal context: per spec §9, Shutdown runs first and must be able to
+	// drain in-flight requests to completion. If request contexts were
+	// tied to the signal context they would already be canceled by the
+	// time Shutdown starts, so every in-flight RoundTrip would fail with
+	// context.Canceled instead of returning the client's real response.
+	// serverCtx is canceled only after the drain (see below), which is
+	// what interrupts work inside hijacked CONNECT tunnels; those are not
+	// part of the graceful drain and are force-closed via Tunnels.CloseAll.
+	serverCtx, cancelServer := context.WithCancel(context.Background())
+	defer cancelServer()
+
 	server := &http.Server{
 		Handler:     handler,
-		BaseContext: func(net.Listener) context.Context { return ctx },
+		BaseContext: func(net.Listener) context.Context { return serverCtx },
+		// Mitigate slowloris-style attacks on the proxy's listening port:
+		// a client has a bounded time to send its request headers, and an
+		// idle keep-alive connection is eventually reclaimed. No
+		// ReadTimeout/WriteTimeout, since those would cap the duration of
+		// legitimate long-lived request/response bodies and tunnels.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go rules.WatchAndReload(ctx, engine, rulesPath, time.Duration(cfg.ReloadIntervalSeconds)*time.Second, logger)
@@ -112,11 +145,16 @@ func Run(ctx context.Context, dataDir string, logger *slog.Logger, listenAddrOve
 	case <-ctx.Done():
 	}
 
+	// Shutdown order (spec §9): stop accepting and drain in-flight
+	// non-hijacked requests first, then cancel the server context (the
+	// reload poller already stopped when the root ctx was canceled), then
+	// force-close the hijacked tunnels the drain cannot see.
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("graceful shutdown of HTTP server failed", "error", err)
 	}
+	cancelServer()
 	handler.Tunnels.CloseAll()
 
 	return nil

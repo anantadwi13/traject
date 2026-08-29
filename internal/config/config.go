@@ -43,7 +43,10 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = DefaultListenAddr
 	}
-	if cfg.ReloadIntervalSeconds == 0 {
+	// Any non-positive value falls back to the default: a negative
+	// interval would reach time.NewTicker in the reload poller, which
+	// panics on a non-positive duration.
+	if cfg.ReloadIntervalSeconds <= 0 {
 		cfg.ReloadIntervalSeconds = DefaultReloadIntervalSeconds
 	}
 
