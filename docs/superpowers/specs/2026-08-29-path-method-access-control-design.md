@@ -26,8 +26,9 @@ default_action: allow   # optional; "allow" (default) or "reject" — used
 rules:
   - match:
       proto: https                # optional: "http" or "https"; omitted = both
-      host: api.example.com       # required: exact hostname or *.wildcard
+      host: api.example.com       # optional: exact hostname or *.wildcard; omitted = any host
       path: /v1/users              # optional: prefix match; omitted = all paths
+      path_case_sensitive: false   # optional, default false (case-insensitive prefix match)
       methods: [GET, POST]         # optional: omitted = all methods
     action: allow                  # optional: "allow" (default) or "reject"
     inject:                        # optional; omit entirely for a no-op match
@@ -37,16 +38,33 @@ rules:
       response:
         headers:
           X-Served-By: traject
+
+  # host-agnostic rule: reject DELETE on any host, any proto, any path
+  - match:
+      methods: [DELETE]
+    action: reject
 ```
 
 - `match.host` supports the same exact/`*.`-wildcard matching as today's
   top-level `match` field (single-level wildcard only: `*.example.com`
   matches `foo.example.com`, not `example.com` or `a.b.example.com`).
+  **Omitting `match.host` matches any host** — every one of `proto`,
+  `host`, `path`, and `methods` is now independently optional, so a rule
+  can be scoped as broadly or narrowly as needed (including, at the
+  extreme, a rule with no `match` fields at all, which matches everything).
 - `match.path` is a **prefix** match on the request path, boundary-aware:
   `/v1/users` matches `/v1/users` and `/v1/users/123`, but not
-  `/v1/usersXYZ`.
-- `match.methods` is case-normalized to uppercase; omitted means any method.
-- `match.proto` is `"http"` or `"https"`; omitted means either.
+  `/v1/usersXYZ`. Matching is **case-insensitive by default**; set
+  `match.path_case_sensitive: true` on a rule to require exact-case
+  matching for that rule's `path`.
+- `match.methods` is case-normalized to uppercase; omitted means any
+  method. Values are **not validated** against a fixed set of known HTTP
+  verbs — any string is accepted, so custom/non-standard methods work
+  without a schema change.
+- `match.proto` is `"http"` or `"https"`, compared case-insensitively;
+  omitted means either.
+- `action` and `default_action` values (`allow`/`reject`) are also compared
+  case-insensitively.
 - A rule with neither `action` nor `inject` is valid: it matches (and its
   pattern is logged, see §6) but has no effect on the request — useful for
   dry-running a rule's match conditions against real traffic before adding
@@ -72,10 +90,11 @@ rule matches at all, `default_action` applies.
 
 ```go
 type Matcher struct {
-    Proto   string   `yaml:"proto,omitempty"`
-    Host    string   `yaml:"host"`
-    Path    string   `yaml:"path,omitempty"`
-    Methods []string `yaml:"methods,omitempty"`
+    Proto             string   `yaml:"proto,omitempty"`
+    Host              string   `yaml:"host,omitempty"`
+    Path              string   `yaml:"path,omitempty"`
+    PathCaseSensitive bool     `yaml:"path_case_sensitive,omitempty"`
+    Methods           []string `yaml:"methods,omitempty"`
 }
 
 type InjectSpec struct {
@@ -117,19 +136,20 @@ type Decision struct {
     Action          Action
     RequestHeaders  http.Header
     ResponseHeaders http.Header
-    Pattern         string // matched rule's host pattern, "" if only default_action applied
+    Pattern         string // e.g. "#3 https api.example.com /v1/users [GET,POST]"; "" if only default_action applied
 }
 
 type compiledRule struct {
-    proto      string              // "", "http", or "https"
-    host       string              // normalized exact host, or ""
-    hostSuffix string              // normalized ".suffix" for a *.wildcard host, or ""
-    path       string              // normalized prefix, "" = any
-    methods    map[string]struct{} // empty = any
-    action     Action
-    requestHeaders  http.Header
-    responseHeaders http.Header
-    pattern    string
+    proto             string              // "", "http", or "https"
+    host              string              // normalized exact host, or "" (any host, if hostSuffix also "")
+    hostSuffix        string              // normalized ".suffix" for a *.wildcard host, or ""
+    path              string              // normalized prefix, "" = any
+    pathCaseSensitive bool
+    methods           map[string]struct{} // empty = any
+    action            Action
+    requestHeaders    http.Header
+    responseHeaders   http.Header
+    pattern           string // precomputed at Compile time, includes the rule's 1-based file position
 }
 
 type RuleSet struct {
@@ -158,13 +178,26 @@ func (rs *RuleSet) Lookup(proto, hostname, path, method string) Decision {
   no measurable benefit at the realistic rule-set sizes here (tens to low
   hundreds of rules).
 - `Compile` returns an error for: unknown `action` value, unknown
-  `default_action` value, invalid host match pattern (same validation as
-  today), and a required-but-missing `match.host`.
+  `default_action` value, or an invalid host match pattern (same validation
+  as today, only run when `match.host` is non-empty — an omitted host is
+  valid and matches any host, not an error). `match.methods` values are
+  **not** validated against a known set (see §2).
 - `Engine` gains the matching `Lookup(proto, hostname, path, method string)
   Decision` signature (§ unchanged otherwise — still an
   `atomic.Pointer[RuleSet]` swap, same reload mechanism).
 - Path-prefix matching: normalize by trimming a trailing `/` from the
-  configured prefix, then match `reqPath == prefix || strings.HasPrefix(reqPath, prefix+"/")`.
+  configured prefix; unless `pathCaseSensitive` is set, lowercase both the
+  configured prefix and the request path before comparing. Then match
+  `reqPath == prefix || strings.HasPrefix(reqPath, prefix+"/")`.
+- **Logged pattern format:** at compile time, each rule's `pattern` is
+  precomputed as `"#<n> <proto-or-*> <host-or-*> <path-or-*> [<methods-or-*>]"`,
+  where `<n>` is the rule's 1-based position in `rules.yaml` and any
+  omitted match dimension renders as `*`. E.g. a rule with only
+  `methods: [DELETE]` at file position 5 renders as `"#5 * * * [DELETE]"`.
+  This makes every rule distinguishable in `matched_rule` log output even
+  when several rules share the same host — the gap that motivated this
+  change during spec review (rules that only differed by path/method used
+  to log identically).
 
 ## 5. Proxy Handler Integration (`internal/proxyhandler`)
 
@@ -207,12 +240,26 @@ proto-fixed), plus `r.URL.Path` and `r.Method`:
 No changes to CA/TLS handling, byte counting, or shutdown — this feature is
 scoped entirely to rule matching and header/response handling.
 
+**Known limitation (CONNECT timing):** `path`/`method` aren't known until a
+request is read *inside* an established CONNECT tunnel, so `handleConnect`
+still signs/caches a leaf certificate and completes a full TLS handshake
+with the client before any `https`-scoped `reject` rule can take effect —
+the reject only happens on the first in-tunnel request, via
+`serveTunnelRequest`. This is expected, not a bug: there is no way to know
+the request's path/method any earlier in the CONNECT flow. It does mean a
+host that's always rejected still costs one leaf-cert signing per hostname
+(cached afterward, same as any other host).
+
 ## 6. Logging
 
 No new fields: `matched_rule` and `status` already communicate a rejection
-(`status: 403`) and which rule caused it. A no-op rule (§2) that matches but
-takes no action is distinguishable from "no rule matched" by `matched_rule`
-being non-empty vs. `-`, which supports rule dry-running before adding
+(`status: 403`) and which rule caused it. `matched_rule` now carries the
+richer pattern format from §4 (e.g. `"#5 * * * [DELETE]"`), so rules that
+share a host but differ by path/method/proto are distinguishable in logs —
+not just "some rule matched," but *which one*, including its position in
+`rules.yaml`. A no-op rule (§2) that matches but takes no action is still
+distinguishable from "no rule matched at all" by `matched_rule` being
+non-empty vs. `-`, which supports rule dry-running before adding
 enforcement.
 
 ## 7. Migration Notes (breaking change)
@@ -224,17 +271,24 @@ enforcement.
 | (implicit allow) | `action: allow` (still the default; can be omitted) |
 | (no path/method/proto scoping) | omit `match.path`/`match.methods`/`match.proto` to match everything, same as before |
 | (specificity-based domain precedence) | rules are evaluated in file order; reorder most-specific rules first |
+| (host always required) | `match.host` is now optional; omit it for a host-agnostic rule (e.g. reject a method on any host) |
+| (path matching, implicitly case-sensitive) | path matching is case-insensitive by default; set `match.path_case_sensitive: true` per rule to opt into exact-case matching |
 
 ## 8. Testing Strategy
 
 - **`internal/config`:** parse the new nested schema (valid and invalid
-  cases: bad `action`/`default_action` values, missing `match.host`).
+  cases: bad `action`/`default_action` values; an omitted `match.host` is a
+  *valid* case, not an error).
 - **`internal/rules`:** rewritten `Compile`/`Lookup` tests — proto, host
-  (exact + wildcard), path-prefix (including boundary cases like
-  `/v1/usersXYZ` not matching `/v1/users`), method matching individually
-  and combined; file-order precedence when multiple rules could match the
-  same request; `default_action` fallback when nothing matches; a no-op
-  rule (no `action`/`inject`) still reports its `Pattern`.
+  (exact + wildcard + omitted/any-host), path-prefix (including boundary
+  cases like `/v1/usersXYZ` not matching `/v1/users`, and case-insensitive
+  vs. `path_case_sensitive: true` behavior), method matching individually
+  and combined (including a custom/non-standard method string); file-order
+  precedence when multiple rules could match the same request;
+  `default_action` fallback when nothing matches; a no-op rule (no
+  `action`/`inject`) still reports its `Pattern`; the `Pattern` format
+  includes the correct 1-based rule number and renders `*` for each
+  omitted match dimension.
 - **`internal/proxyhandler`:** extend the existing `httptest`-based tests
   (both plain-HTTP and CONNECT paths) — reject short-circuits before the
   upstream `httptest.Server` is ever contacted; response headers appear on
