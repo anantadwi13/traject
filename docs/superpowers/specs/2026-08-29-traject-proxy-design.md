@@ -2,6 +2,13 @@
 
 Date: 2026-08-29
 Status: Approved for implementation planning
+Validation: the CA generation, leaf signing (§4), CONNECT hijack/TLS
+termination, header injection, and upstream forwarding (§6) were
+exercised end-to-end in a standalone POC before implementation began.
+The POC surfaced and this spec now reflects two corrections: leaf certs
+need `IPAddresses` (not `DNSNames`) for IP-literal upstreams, and the
+upstream dial must preserve the CONNECT target's actual port rather than
+assuming 443.
 
 ## 1. Goal
 
@@ -68,10 +75,14 @@ the CA Manager) before that same logic runs, once per CONNECT tunnel.
 
 **Leaf certificate signing (per intercepted host):**
 - In-memory cache: `map[string]*tls.Certificate`, guarded by `RWMutex`.
-- Cache miss: generate an ECDSA P-256 key, build a leaf cert with
-  `DNSNames: [hostname]`, random serial, `NotBefore: now-1h`,
-  `NotAfter: min(now+1y, ca.NotAfter)`, signed by the CA key. Insert into
-  cache.
+- Cache miss: generate an ECDSA P-256 key, build a leaf cert with a
+  random serial, `NotBefore: now-1h`, `NotAfter: min(now+1y, ca.NotAfter)`,
+  signed by the CA key. Set `DNSNames: [hostname]` unless hostname parses
+  as an IP literal, in which case set `IPAddresses: [ip]` instead — Go's
+  TLS verification checks `IPAddresses`, not `DNSNames`, when the
+  connection target is an IP (relevant for any upstream reached by IP
+  rather than hostname, and confirmed necessary by a POC using an
+  IP-literal test upstream). Insert into cache.
 - Concurrent signing requests for the same new hostname are coalesced
   (singleflight or equivalent) so signing happens at most once per
   hostname per process lifetime.
@@ -154,7 +165,14 @@ Both paths strip hop-by-hop headers (`Connection`, `Proxy-Connection`,
 
 **HTTPS path** (`CONNECT host:443`):
 1. Hijack the client connection, write `200 Connection Established`.
-2. Extract `hostname` from the CONNECT target (strip the `:port` suffix),
+2. Extract `hostname` from the CONNECT target (strip the `:port` suffix)
+   and separately keep the full CONNECT target as `upstreamAddr`
+   (defaulting to port 443 only if the target somehow has no port — a
+   CONNECT target should always include one). `hostname` is used for rule
+   matching and the leaf cert's identity; `upstreamAddr` is used for the
+   actual upstream dial in step 4, so a client CONNECTing to a
+   non-standard HTTPS port is forwarded to that same port rather than
+   always 443.
    `CAManager.GetLeafCert(hostname)`, then `tls.Server()` the hijacked
    conn with `NextProtos: []string{"http/1.1"}` — the proxy now
    impersonates `hostname` to the client. Restricting ALPN to HTTP/1.1 is
@@ -169,7 +187,7 @@ Both paths strip hop-by-hop headers (`Connection`, `Proxy-Connection`,
    is bound to one TLS identity/leaf cert — that's the correct match key,
    not a per-request `Host` header), then header-injected and
    hop-by-hop-stripped identically to the HTTP path.
-4. Forward upstream over a real TLS client connection to `hostname:443`
+4. Forward upstream over a real TLS client connection to `upstreamAddr`
    (standard certificate verification, extended by `upstream_ca_dir` if
    configured), write the response back over the client-facing TLS
    connection.
