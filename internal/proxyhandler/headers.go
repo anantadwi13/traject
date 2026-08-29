@@ -16,14 +16,16 @@ var hopByHopHeaders = []string{
 	"Proxy-Authorization",
 }
 
-// InjectHeaders overwrites req's headers with ruleHeaders. Existing
-// client-supplied headers of the same name are replaced.
-func InjectHeaders(req *http.Request, ruleHeaders http.Header) {
+// InjectHeaders overwrites h with ruleHeaders. Existing headers of the
+// same name are replaced. Used for both a request's headers (rule
+// request-side injection) and a response's headers (rule response-side
+// injection) — the caller decides which http.Header to pass.
+func InjectHeaders(h http.Header, ruleHeaders http.Header) {
 	for k, v := range ruleHeaders {
 		if len(v) == 0 {
 			continue
 		}
-		req.Header.Set(k, v[0])
+		h.Set(k, v[0])
 	}
 }
 

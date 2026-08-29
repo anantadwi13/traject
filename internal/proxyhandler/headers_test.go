@@ -2,27 +2,26 @@ package proxyhandler
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"testing"
 )
 
 func TestInjectHeaders_OverwritesExistingHeader(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
-	req.Header.Set("X-Api-Key", "client-value")
+	h := http.Header{}
+	h.Set("X-Api-Key", "client-value")
 
-	InjectHeaders(req, http.Header{"X-Api-Key": {"rule-value"}})
+	InjectHeaders(h, http.Header{"X-Api-Key": {"rule-value"}})
 
-	if got := req.Header.Get("X-Api-Key"); got != "rule-value" {
+	if got := h.Get("X-Api-Key"); got != "rule-value" {
 		t.Errorf("X-Api-Key = %q, want %q", got, "rule-value")
 	}
 }
 
 func TestInjectHeaders_AddsNewHeader(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	h := http.Header{}
 
-	InjectHeaders(req, http.Header{"X-Env": {"staging"}})
+	InjectHeaders(h, http.Header{"X-Env": {"staging"}})
 
-	if got := req.Header.Get("X-Env"); got != "staging" {
+	if got := h.Get("X-Env"); got != "staging" {
 		t.Errorf("X-Env = %q, want %q", got, "staging")
 	}
 }
