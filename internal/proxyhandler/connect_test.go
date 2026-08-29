@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,6 +144,207 @@ func TestHandleConnect_StripsHopByHopHeaders(t *testing.T) {
 
 	if received.Get("Proxy-Authorization") != "" {
 		t.Errorf("upstream received Proxy-Authorization = %q, want stripped", received.Get("Proxy-Authorization"))
+	}
+}
+
+// newTunnelTestProxy starts a proxy Handler that trusts upstreamCert (if
+// non-nil) and returns an http.Client configured to use that proxy and to
+// trust its MITM CA, a counter of the CONNECT requests the proxy received,
+// and an accessor for the CONNECT targets it saw.
+func newTunnelTestProxy(t *testing.T, raw *config.RawRules, upstreamCert *x509.Certificate) (*http.Client, *atomic.Int64, func() []string) {
+	t.Helper()
+
+	testCA, err := ca.Generate()
+	if err != nil {
+		t.Fatalf("ca.Generate: %v", err)
+	}
+
+	upstreamPool := x509.NewCertPool()
+	if upstreamCert != nil {
+		upstreamPool.AddCert(upstreamCert)
+	}
+
+	h := &Handler{
+		Rules:     newTestEngine(t, raw),
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: upstreamPool}},
+		Leafs:     ca.NewLeafManager(testCA),
+		Tunnels:   NewTunnelRegistry(),
+		Logger:    discardLogger(),
+	}
+
+	var connectCount atomic.Int64
+	var mu sync.Mutex
+	var connectTargets []string
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			connectCount.Add(1)
+			mu.Lock()
+			connectTargets = append(connectTargets, r.Host)
+			mu.Unlock()
+		}
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxySrv.Close)
+
+	clientPool := x509.NewCertPool()
+	clientPool.AddCert(testCA.Cert)
+	proxyURL, _ := url.Parse(proxySrv.URL)
+	client := &http.Client{Transport: &http.Transport{
+		Proxy:           http.ProxyURL(proxyURL),
+		TLSClientConfig: &tls.Config{RootCAs: clientPool},
+	}}
+
+	targets := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), connectTargets...)
+	}
+	return client, &connectCount, targets
+}
+
+func TestHandleConnect_KeepAliveServesSequentialRequestsOnOneTunnel(t *testing.T) {
+	var mu sync.Mutex
+	var receivedKeys []string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		receivedKeys = append(receivedKeys, r.Header.Get("X-Api-Key"))
+		mu.Unlock()
+		w.Write([]byte(r.URL.Path))
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreamHost := hostOnly(upstream.Listener.Addr().String())
+	client, connectCount, _ := newTunnelTestProxy(t, &config.RawRules{Rules: []config.RawRule{
+		{Match: upstreamHost, Headers: map[string]string{"X-Api-Key": "rule-value"}},
+	}}, upstream.Certificate())
+
+	for _, path := range []string{"/one", "/two", "/three"} {
+		resp, err := client.Get(upstream.URL + path)
+		if err != nil {
+			t.Fatalf("client.Get(%s): %v", path, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body for %s: %v", path, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status for %s = %d, want 200", path, resp.StatusCode)
+		}
+		if string(body) != path {
+			t.Errorf("body for %s = %q, want %q", path, body, path)
+		}
+	}
+
+	if got := connectCount.Load(); got != 1 {
+		t.Fatalf("CONNECT count = %d, want 1: the three requests should share one tunnel", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(receivedKeys) != 3 {
+		t.Fatalf("upstream saw %d requests, want 3", len(receivedKeys))
+	}
+	for i, key := range receivedKeys {
+		if key != "rule-value" {
+			t.Errorf("request %d: upstream received X-Api-Key = %q, want %q (headers must be injected on every keep-alive request)", i, key, "rule-value")
+		}
+	}
+}
+
+func TestEnsurePort(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"example.com:8443", "example.com:8443"},
+		{"example.com", "example.com:443"},
+		{"127.0.0.1:8443", "127.0.0.1:8443"},
+		{"127.0.0.1", "127.0.0.1:443"},
+	}
+	for _, c := range cases {
+		if got := ensurePort(c.in, "443"); got != c.want {
+			t.Errorf("ensurePort(%q, \"443\") = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// TestHandleConnect_DialsUpstreamOnCONNECTTargetPort proves the upstream
+// dial uses the port from the CONNECT target rather than a hardcoded 443:
+// the upstream listens on an ephemeral port and nothing in the test
+// environment listens on 443, so a successful round trip can only mean
+// the real port was used.
+func TestHandleConnect_DialsUpstreamOnCONNECTTargetPort(t *testing.T) {
+	var gotRequest bool
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRequest = true
+		w.Write([]byte("reached-upstream"))
+	}))
+	t.Cleanup(upstream.Close)
+
+	_, upstreamPort, err := net.SplitHostPort(upstream.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split upstream addr: %v", err)
+	}
+	if upstreamPort == "443" {
+		t.Skipf("upstream landed on port 443, test cannot distinguish")
+	}
+
+	client, _, targets := newTunnelTestProxy(t, &config.RawRules{}, upstream.Certificate())
+
+	resp, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatalf("client.Get: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if string(body) != "reached-upstream" {
+		t.Errorf("body = %q, want %q", body, "reached-upstream")
+	}
+	if !gotRequest {
+		t.Error("upstream never received the request")
+	}
+	recorded := targets()
+	if len(recorded) != 1 {
+		t.Fatalf("recorded CONNECT targets = %v, want exactly one", recorded)
+	}
+	if _, port, err := net.SplitHostPort(recorded[0]); err != nil || port != upstreamPort {
+		t.Errorf("CONNECT target = %q, want port %s", recorded[0], upstreamPort)
+	}
+}
+
+// TestHandleConnect_UpstreamFailureReturnsParseable502 covers the failure
+// path inside an already-established tunnel: the proxy cannot use
+// http.ResponseWriter there, so it writes a raw response. The client must
+// get a well-formed 502 rather than a corrupt or hung connection.
+func TestHandleConnect_UpstreamFailureReturnsParseable502(t *testing.T) {
+	// A listener that is bound and then closed gives an address that
+	// reliably refuses connections.
+	deadListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	deadAddr := deadListener.Addr().String()
+	deadListener.Close()
+
+	client, _, _ := newTunnelTestProxy(t, &config.RawRules{}, nil)
+
+	resp, err := client.Get("https://" + deadAddr + "/anything")
+	if err != nil {
+		t.Fatalf("client.Get: %v (want a parseable 502 response, not a transport error)", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadGateway)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if len(body) != 0 {
+		t.Errorf("body = %q, want empty", body)
 	}
 }
 
