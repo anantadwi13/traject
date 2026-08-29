@@ -2,8 +2,8 @@
 
 build:
 	go build -o traject ./cmd/traject
-	go build -o echoserver ./cmd/echoserver
-	go build -o gentestcert ./cmd/gentestcert
+	go build -o echoserver ./e2e/cmd/echoserver
+	go build -o gentestcert ./e2e/cmd/gentestcert
 
 test:
 	go test ./... -race
