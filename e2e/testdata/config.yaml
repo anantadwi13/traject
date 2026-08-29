@@ -1,0 +1,3 @@
+listen_addr: ":8080"
+upstream_ca_dir: "/upstream-cas"
+reload_interval_seconds: 5

@@ -1,0 +1,55 @@
+services:
+  certgen:
+    build: .
+    entrypoint: ["/usr/local/bin/gentestcert"]
+    command: ["-out-dir=/certs", "-hostname=echoserver"]
+    volumes:
+      - certs:/certs
+
+  echoserver:
+    build: .
+    entrypoint: ["/usr/local/bin/echoserver"]
+    command: ["-http-addr=:8080", "-https-addr=:8443", "-tls-cert=/certs/leaf.crt", "-tls-key=/certs/leaf.key"]
+    depends_on:
+      certgen:
+        condition: service_completed_successfully
+    volumes:
+      - certs:/certs:ro
+
+  traject:
+    build: .
+    entrypoint: ["/usr/local/bin/traject"]
+    environment:
+      - TRAJECT_DATA_DIR=/data
+    depends_on:
+      certgen:
+        condition: service_completed_successfully
+      echoserver:
+        condition: service_started
+    volumes:
+      - traject-data:/data
+      - certs:/upstream-cas:ro
+      - ./e2e/testdata/config.yaml:/data/config.yaml:ro
+      - ./e2e/testdata/rules.yaml:/data/rules.yaml:ro
+
+  e2e-runner:
+    build:
+      context: .
+      target: build
+    working_dir: /src
+    command: ["go", "test", "-tags=e2e", "./e2e/...", "-v"]
+    depends_on:
+      traject:
+        condition: service_started
+      echoserver:
+        condition: service_started
+    volumes:
+      - traject-data:/data:ro
+    environment:
+      - TRAJECT_PROXY_ADDR=traject:8080
+      - ECHOSERVER_HOST=echoserver
+      - TRAJECT_CA_PATH=/data/ca.crt
+
+volumes:
+  certs:
+  traject-data:

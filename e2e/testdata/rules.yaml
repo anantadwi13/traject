@@ -1,0 +1,4 @@
+rules:
+  - match: "echoserver"
+    headers:
+      X-Traject-Test: "injected"
