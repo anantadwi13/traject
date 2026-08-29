@@ -16,7 +16,7 @@ make build      # builds ./traject, ./echoserver, ./gentestcert
 make test       # go test ./... -race
 make vet        # go vet ./...
 make fmt        # gofmt -l .  (lists unformatted files; does not rewrite)
-make e2e-up     # docker compose -f docker-compose.e2e.yml up --build --abort-on-container-exit --exit-code-from e2e-runner
+make e2e-up     # docker compose -f docker-compose.e2e.yml up --build --abort-on-container-exit --exit-code-from e2e-runner echoserver traject e2e-runner
 make e2e-down   # docker compose -f docker-compose.e2e.yml down -v
 make clean      # rm -f traject echoserver gentestcert
 ```
