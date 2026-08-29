@@ -15,6 +15,12 @@ go build -o traject ./cmd/traject
 TRAJECT_DATA_DIR=~/.traject ./traject
 ```
 
+Or, to build `traject` plus the e2e-test-support binaries
+(`e2e/cmd/echoserver`, `e2e/cmd/gentestcert`) in one step:
+```bash
+make build
+```
+
 `TRAJECT_DATA_DIR` defaults to `~/.traject` if unset. On first run,
 traject creates that directory and generates a CA (`ca.crt`, `ca.key`)
 inside it if one doesn't already exist.
@@ -112,6 +118,7 @@ export HTTPS_PROXY=http://<proxy-host>:8080
 ```bash
 go test ./... -race
 ```
+Or: `make test`
 
 ## End-to-end test (Docker Compose)
 
@@ -119,3 +126,4 @@ go test ./... -race
 docker compose -f docker-compose.e2e.yml up --build --abort-on-container-exit --exit-code-from e2e-runner
 docker compose -f docker-compose.e2e.yml down -v
 ```
+Or: `make e2e-up` / `make e2e-down`
