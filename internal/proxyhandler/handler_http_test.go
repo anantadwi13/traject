@@ -37,6 +37,12 @@ func proxyClient(t *testing.T, proxyURL string) *http.Client {
 	return &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pURL)}}
 }
 
+// requestInject builds an InjectRule that only sets request-side headers,
+// the shape most tests in this package need.
+func requestInject(headers map[string]string) *config.InjectRule {
+	return &config.InjectRule{Request: &config.InjectSpec{Headers: headers}}
+}
+
 func TestHandlePlainHTTP_InjectsAndOverwritesHeaders(t *testing.T) {
 	var received http.Header
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +53,7 @@ func TestHandlePlainHTTP_InjectsAndOverwritesHeaders(t *testing.T) {
 
 	upstreamHost := hostOnly(upstream.Listener.Addr().String())
 	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
-		{Match: upstreamHost, Headers: map[string]string{"X-Api-Key": "rule-value"}},
+		{Match: config.Matcher{Host: upstreamHost}, Inject: requestInject(map[string]string{"X-Api-Key": "rule-value"})},
 	}})
 
 	h := &Handler{Rules: engine, Transport: &http.Transport{}, Logger: discardLogger()}
@@ -83,7 +89,7 @@ func TestHandlePlainHTTP_MatchesMixedCaseHostAgainstLowercaseRule(t *testing.T) 
 	t.Cleanup(upstream.Close)
 
 	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
-		{Match: "example.com", Headers: map[string]string{"X-Api-Key": "rule-value"}},
+		{Match: config.Matcher{Host: "example.com"}, Inject: requestInject(map[string]string{"X-Api-Key": "rule-value"})},
 	}})
 
 	// Route the named host to the local upstream without touching DNS.
@@ -158,5 +164,71 @@ func TestHandlePlainHTTP_UpstreamFailureReturns502(t *testing.T) {
 
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadGateway)
+	}
+}
+
+func TestHandlePlainHTTP_RejectRuleReturns403WithoutContactingUpstream(t *testing.T) {
+	var upstreamHit bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreamHost := hostOnly(upstream.Listener.Addr().String())
+	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
+		{Match: config.Matcher{Host: upstreamHost, Path: "/admin"}, Action: "reject"},
+	}})
+
+	h := &Handler{Rules: engine, Transport: &http.Transport{}, Logger: discardLogger()}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+	client := proxyClient(t, proxySrv.URL)
+
+	req, _ := http.NewRequest(http.MethodGet, upstream.URL+"/admin", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusForbidden)
+	}
+	if upstreamHit {
+		t.Error("upstream was contacted for a rejected request")
+	}
+}
+
+func TestHandlePlainHTTP_InjectsResponseHeaders(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreamHost := hostOnly(upstream.Listener.Addr().String())
+	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
+		{
+			Match: config.Matcher{Host: upstreamHost},
+			Inject: &config.InjectRule{
+				Response: &config.InjectSpec{Headers: map[string]string{"X-Served-By": "traject"}},
+			},
+		},
+	}})
+
+	h := &Handler{Rules: engine, Transport: &http.Transport{}, Logger: discardLogger()}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+	client := proxyClient(t, proxySrv.URL)
+
+	req, _ := http.NewRequest(http.MethodGet, upstream.URL, nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if got := resp.Header.Get("X-Served-By"); got != "traject" {
+		t.Errorf("X-Served-By = %q, want %q", got, "traject")
 	}
 }

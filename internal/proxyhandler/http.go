@@ -6,16 +6,31 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/anantadwi13/traject/internal/rules"
 )
 
 func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	hostname := hostOnly(r.Host)
 
-	headers, pattern, matched := h.Rules.Lookup(hostname)
-	if matched {
-		InjectHeaders(r, headers)
+	decision := h.Rules.Lookup("http", hostname, r.URL.Path, r.Method)
+
+	if decision.Action == rules.ActionReject {
+		LogRequest(h.Logger, RequestLog{
+			Method:      r.Method,
+			Scheme:      "http",
+			Host:        hostname,
+			MatchedRule: decision.Pattern,
+			Status:      http.StatusForbidden,
+			LatencyMs:   time.Since(start).Milliseconds(),
+			RemoteAddr:  r.RemoteAddr,
+		})
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
 	}
+
+	InjectHeaders(r.Header, decision.RequestHeaders)
 	StripHopByHopHeaders(r.Header)
 
 	outReq := r.Clone(r.Context())
@@ -32,6 +47,7 @@ func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	InjectHeaders(resp.Header, decision.ResponseHeaders)
 	StripHopByHopHeaders(resp.Header)
 	for k, v := range resp.Header {
 		w.Header()[k] = v
@@ -45,7 +61,7 @@ func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 		Method:        r.Method,
 		Scheme:        "http",
 		Host:          hostname,
-		MatchedRule:   pattern,
+		MatchedRule:   decision.Pattern,
 		Status:        resp.StatusCode,
 		LatencyMs:     time.Since(start).Milliseconds(),
 		RemoteAddr:    r.RemoteAddr,
