@@ -1,10 +1,12 @@
 package proxyhandler
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -485,6 +487,159 @@ func TestHandleConnect_RejectRuleReturns403AndKeepsTunnelOpenForNextRequest(t *t
 	defer mu.Unlock()
 	if upstreamHits != 1 {
 		t.Errorf("upstream was hit %d times, want 1 (only the allowed /public request)", upstreamHits)
+	}
+}
+
+// newRawTunnelProxy starts a proxy Handler (with tune applied to it
+// before serving, for knobs a test needs to shrink) and returns the
+// proxy's listen address plus a TLS config trusting its MITM CA — enough
+// to drive a tunnel by hand when net/http's client would get in the way.
+func newRawTunnelProxy(t *testing.T, raw *config.RawRules, tune func(*Handler)) (string, *tls.Config) {
+	t.Helper()
+
+	testCA, err := ca.Generate()
+	if err != nil {
+		t.Fatalf("ca.Generate: %v", err)
+	}
+
+	h := &Handler{
+		Rules:     newTestEngine(t, raw),
+		Transport: &http.Transport{},
+		Leafs:     ca.NewLeafManager(testCA),
+		Tunnels:   NewTunnelRegistry(),
+		Logger:    discardLogger(),
+	}
+	if tune != nil {
+		tune(h)
+	}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+
+	clientPool := x509.NewCertPool()
+	clientPool.AddCert(testCA.Cert)
+	return proxySrv.Listener.Addr().String(), &tls.Config{RootCAs: clientPool}
+}
+
+// openTunnel performs a CONNECT to target through the proxy at proxyAddr
+// and returns the TLS connection the proxy terminates, plus a reader over
+// it.
+func openTunnel(t *testing.T, proxyAddr, target string, clientTLS *tls.Config) (*tls.Conn, *bufio.Reader) {
+	t.Helper()
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		t.Fatalf("split target: %v", err)
+	}
+	cfg := clientTLS.Clone()
+	cfg.ServerName = host
+	tlsConn := tls.Client(conn, cfg)
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("client TLS handshake: %v", err)
+	}
+	t.Cleanup(func() { tlsConn.Close() })
+
+	return tlsConn, bufio.NewReader(tlsConn)
+}
+
+// TestHandleConnect_OversizedRejectedBodyClosesTunnel covers the bounded
+// drain: the read deadline is cleared once a request's headers are in, so
+// an unbounded drain of an already-rejected body would let a client park
+// the tunnel goroutine (and its registry entry) on a body it announced
+// but never finishes sending. Once the drain gives up, the stream is
+// mid-body and the tunnel must be closed rather than reused.
+func TestHandleConnect_OversizedRejectedBodyClosesTunnel(t *testing.T) {
+	const target = "blocked.example.test:443"
+	proxyAddr, clientTLS := newRawTunnelProxy(t, &config.RawRules{Rules: []config.RawRule{
+		{Match: config.Matcher{Host: "blocked.example.test", Path: "/admin"}, Action: "reject"},
+	}}, func(h *Handler) {
+		h.rejectDrainLimit = 1024
+		h.rejectDrainTimeout = 2 * time.Second
+	})
+
+	tlsConn, br := openTunnel(t, proxyAddr, target, clientTLS)
+
+	body := strings.Repeat("x", 8192) // well over the 1 KiB drain limit
+	if _, err := fmt.Fprintf(tlsConn, "POST /admin HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s",
+		target, len(body), body); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+
+	tlsConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusForbidden)
+	}
+
+	// The tunnel must be gone: a live one would instead sit idle here
+	// until this deadline expires.
+	tlsConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := br.ReadByte(); err == nil {
+		t.Error("tunnel stayed open after an oversized rejected body; want it closed")
+	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Errorf("tunnel neither closed nor served: read timed out (%v)", err)
+	}
+}
+
+// TestHandleConnect_ResponseInjectionCannotSmuggleHopByHopHeaders is the
+// tunnel-side counterpart of the plain-HTTP test by the same name: the
+// response is written straight to the client's connection here, so the
+// inject-then-strip ordering is the only thing keeping a misconfigured
+// rule from putting a hop-by-hop header on the wire.
+func TestHandleConnect_ResponseInjectionCannotSmuggleHopByHopHeaders(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreamHost := hostOnly(upstream.Listener.Addr().String())
+	client, _, _ := newTunnelTestProxy(t, &config.RawRules{Rules: []config.RawRule{
+		{
+			Match: config.Matcher{Host: upstreamHost},
+			Inject: &config.InjectRule{
+				Response: &config.InjectSpec{Headers: map[string]string{
+					"Keep-Alive":         "timeout=5",
+					"Proxy-Authenticate": "Basic realm=\"smuggled\"",
+					"X-Served-By":        "traject",
+				}},
+			},
+		},
+	}}, upstream.Certificate())
+
+	resp, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatalf("client.Get: %v", err)
+	}
+	defer resp.Body.Close()
+
+	for _, name := range []string{"Keep-Alive", "Proxy-Authenticate"} {
+		if got := resp.Header.Get(name); got != "" {
+			t.Errorf("client received hop-by-hop header %s = %q, want it stripped after injection", name, got)
+		}
+	}
+	if got := resp.Header.Get("X-Served-By"); got != "traject" {
+		t.Errorf("X-Served-By = %q, want %q: stripping must not drop ordinary injected headers", got, "traject")
 	}
 }
 

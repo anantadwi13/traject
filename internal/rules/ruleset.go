@@ -3,6 +3,7 @@ package rules
 import (
 	"fmt"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 
@@ -177,14 +178,17 @@ func formatPattern(n int, m config.Matcher) string {
 
 // Lookup returns the decision for a request: the first rule (in file
 // order) whose proto, host, path, and method all match, or the
-// configured default action if none do.
-func (rs *RuleSet) Lookup(proto, hostname, path, method string) Decision {
+// configured default action if none do. proto, hostname, method and
+// reqPath are normalized here, so callers can pass a request's values
+// verbatim.
+func (rs *RuleSet) Lookup(proto, hostname, reqPath, method string) Decision {
 	proto = strings.ToLower(proto)
 	hostname = strings.ToLower(hostname)
 	method = strings.ToUpper(method)
+	reqPath = normalizePath(reqPath)
 
 	for _, r := range rs.rules {
-		if r.matches(proto, hostname, path, method) {
+		if r.matches(proto, hostname, reqPath, method) {
 			return Decision{
 				Action:          r.action,
 				RequestHeaders:  r.requestHeaders,
@@ -197,14 +201,29 @@ func (rs *RuleSet) Lookup(proto, hostname, path, method string) Decision {
 	return Decision{Action: rs.defaultAction}
 }
 
-func (r *compiledRule) matches(proto, hostname, path, method string) bool {
+// normalizePath collapses "//" and "/./" and resolves "/../" in a
+// request path. Go's net/http server hands a raw Handler the path exactly
+// as the client wrote it (only ServeMux cleans paths), so without this a
+// client could slip past a `path: /admin` reject rule with
+// "/public/../admin" — which an upstream that does normalize (nginx,
+// Apache, most app frameworks) then serves as /admin. Only the
+// rule-matching input is normalized; the forwarded request keeps its
+// original path.
+func normalizePath(reqPath string) string {
+	if reqPath == "" {
+		return ""
+	}
+	return path.Clean(reqPath)
+}
+
+func (r *compiledRule) matches(proto, hostname, reqPath, method string) bool {
 	if r.proto != "" && r.proto != proto {
 		return false
 	}
 	if !r.hostMatches(hostname) {
 		return false
 	}
-	if !r.pathMatches(path) {
+	if !r.pathMatches(reqPath) {
 		return false
 	}
 	if len(r.methods) > 0 {

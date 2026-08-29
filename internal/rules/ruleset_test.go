@@ -87,6 +87,55 @@ func TestLookup_PathPrefixBoundary(t *testing.T) {
 	}
 }
 
+// TestLookup_NormalizesRequestPathBeforeMatching covers the traversal
+// bypass: net/http hands a raw Handler the request path exactly as the
+// client wrote it, so a rule matching "/admin" must still fire for
+// "/public/../admin" — an upstream that normalizes would otherwise serve
+// the rejected resource.
+func TestLookup_NormalizesRequestPathBeforeMatching(t *testing.T) {
+	rs, err := Compile(&config.RawRules{Rules: []config.RawRule{
+		{Match: config.Matcher{Path: "/admin"}, Action: "reject"},
+	}})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	cases := []struct {
+		path      string
+		wantMatch bool
+	}{
+		{"/admin/secret", true},
+		{"/public/../admin/secret", true},
+		{"//admin/secret", true},
+		{"/./admin/secret", true},
+		{"/../admin/secret", true}, // what url parsing makes of "/%2e%2e/admin/secret"
+		{"/admin/../public", false},
+		{"/public/secret", false},
+		{"/adminXYZ", false},
+	}
+	for _, c := range cases {
+		d := rs.Lookup("http", "any.host", c.path, "GET")
+		if gotMatch := d.Action == ActionReject; gotMatch != c.wantMatch {
+			t.Errorf("path %q: matched = %v, want %v", c.path, gotMatch, c.wantMatch)
+		}
+	}
+}
+
+// TestLookup_EmptyPathDoesNotBecomeDot guards the path.Clean("") == "."
+// edge case: an absent path must keep meaning "no path", not the literal
+// current-directory string.
+func TestLookup_EmptyPathDoesNotBecomeDot(t *testing.T) {
+	rs, err := Compile(&config.RawRules{Rules: []config.RawRule{
+		{Match: config.Matcher{Path: "."}, Action: "reject"},
+	}})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if d := rs.Lookup("http", "any.host", "", "GET"); d.Action == ActionReject {
+		t.Error("empty request path matched a rule for \".\"")
+	}
+}
+
 func TestLookup_PathCaseInsensitiveByDefault(t *testing.T) {
 	rs, err := Compile(&config.RawRules{Rules: []config.RawRule{
 		{Match: config.Matcher{Path: "/V1/Users"}, Action: "reject"},

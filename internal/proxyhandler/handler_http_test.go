@@ -1,7 +1,10 @@
 package proxyhandler
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -9,11 +12,36 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/anantadwi13/traject/internal/config"
 	"github.com/anantadwi13/traject/internal/rules"
 )
+
+// rawProxyRequest sends one hand-written request line to the proxy over a
+// raw connection. Going under net/http's client is what makes the
+// request-target reach the handler byte-for-byte — absolute-form URIs and
+// traversal segments included — instead of whatever the client library
+// would have normalized it into.
+func rawProxyRequest(t *testing.T, proxyAddr, requestTarget, host string) *http.Response {
+	t.Helper()
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", requestTarget, host); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
 
 func newTestEngine(t *testing.T, raw *config.RawRules) *rules.Engine {
 	t.Helper()
@@ -197,6 +225,182 @@ func TestHandlePlainHTTP_RejectRuleReturns403WithoutContactingUpstream(t *testin
 	}
 	if upstreamHit {
 		t.Error("upstream was contacted for a rejected request")
+	}
+}
+
+// TestHandlePlainHTTP_AbsoluteFormHTTPSRequestMatchesHTTPSRules covers a
+// rule bypass: a forward proxy legitimately receives absolute-form
+// request URIs with no CONNECT, and RoundTrip forwards them over the
+// scheme in the request line. Matching such a request as "http" would let
+// a client evade any `proto: https` rule by writing "https://" into the
+// request line.
+func TestHandlePlainHTTP_AbsoluteFormHTTPSRequestMatchesHTTPSRules(t *testing.T) {
+	var upstreamHit bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreamHost := hostOnly(upstream.Listener.Addr().String())
+	upstreamAddr := upstream.Listener.Addr().String()
+	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
+		{Match: config.Matcher{Proto: "https", Host: upstreamHost}, Action: "reject"},
+	}})
+
+	h := &Handler{Rules: engine, Transport: &http.Transport{}, Logger: discardLogger()}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+
+	resp := rawProxyRequest(t, proxySrv.Listener.Addr().String(), "https://"+upstreamAddr+"/secret", upstreamAddr)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("status = %d, want %d: an absolute-form https:// request must match a proto: https rule", resp.StatusCode, http.StatusForbidden)
+	}
+	if upstreamHit {
+		t.Error("upstream was contacted for a request a proto: https reject rule covers")
+	}
+}
+
+// TestHandlePlainHTTP_RejectRuleSurvivesPathTraversalForms proves the
+// rule matcher sees a normalized path: net/http does not clean paths for
+// a raw Handler, so each of these forms would otherwise reach an upstream
+// that does normalize (nginx, Apache, most frameworks) as /admin/secret.
+func TestHandlePlainHTTP_RejectRuleSurvivesPathTraversalForms(t *testing.T) {
+	var upstreamHits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreamHost := hostOnly(upstream.Listener.Addr().String())
+	upstreamAddr := upstream.Listener.Addr().String()
+	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
+		{Match: config.Matcher{Host: upstreamHost, Path: "/admin"}, Action: "reject"},
+	}})
+
+	h := &Handler{Rules: engine, Transport: &http.Transport{}, Logger: discardLogger()}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+	proxyAddr := proxySrv.Listener.Addr().String()
+
+	for _, target := range []string{
+		"/admin/secret",
+		"/public/../admin/secret",
+		"//admin/secret",
+		"/./admin/secret",
+		"/%2e%2e/admin/secret",
+	} {
+		resp := rawProxyRequest(t, proxyAddr, "http://"+upstreamAddr+target, upstreamAddr)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("target %q: status = %d, want %d", target, resp.StatusCode, http.StatusForbidden)
+		}
+	}
+	if got := upstreamHits.Load(); got != 0 {
+		t.Errorf("upstream was contacted %d times for rejected paths, want 0", got)
+	}
+
+	// A path that only looks like a traversal of /admin must still pass.
+	resp := rawProxyRequest(t, proxyAddr, "http://"+upstreamAddr+"/admin/../public", upstreamAddr)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status for /admin/../public = %d, want %d: normalization must not over-reject", resp.StatusCode, http.StatusOK)
+	}
+}
+
+// TestHandlePlainHTTP_RejectedRequestLogsAsRequestNotError pins the
+// reject path to the structured per-request log: a policy denial is
+// normal operation, not a connection error, and dashboards keyed on the
+// "request" line would miss every rejection otherwise.
+func TestHandlePlainHTTP_RejectedRequestLogsAsRequestNotError(t *testing.T) {
+	logBuf := &threadSafeBuffer{}
+	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
+		{Match: config.Matcher{Host: "blocked.example.com"}, Action: "reject"},
+	}})
+
+	h := &Handler{
+		Rules:     engine,
+		Transport: &http.Transport{},
+		Logger:    slog.New(slog.NewJSONHandler(logBuf, nil)),
+	}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+	client := proxyClient(t, proxySrv.URL)
+
+	req, _ := http.NewRequest(http.MethodGet, "http://blocked.example.com/anything", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusForbidden)
+	}
+
+	var found bool
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("log line is not JSON: %q", line)
+		}
+		switch entry["msg"] {
+		case "request":
+			found = true
+			if entry["status"] != float64(http.StatusForbidden) {
+				t.Errorf("request log status = %v, want %d", entry["status"], http.StatusForbidden)
+			}
+			if entry["level"] != "INFO" {
+				t.Errorf("request log level = %v, want INFO", entry["level"])
+			}
+		case "connection error":
+			t.Errorf("rejected request logged via LogError: %q", line)
+		}
+	}
+	if !found {
+		t.Errorf("no \"request\" log line for the rejected request; got: %q", logBuf.String())
+	}
+}
+
+// TestHandlePlainHTTP_ResponseInjectionCannotSmuggleHopByHopHeaders
+// pins the inject-then-strip ordering: a rule that (mis)configures a
+// hop-by-hop header on the response side must not be able to put it on
+// the wire, so StripHopByHopHeaders has to run after InjectHeaders.
+func TestHandlePlainHTTP_ResponseInjectionCannotSmuggleHopByHopHeaders(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreamHost := hostOnly(upstream.Listener.Addr().String())
+	upstreamAddr := upstream.Listener.Addr().String()
+	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
+		{
+			Match: config.Matcher{Host: upstreamHost},
+			Inject: &config.InjectRule{
+				Response: &config.InjectSpec{Headers: map[string]string{
+					"Keep-Alive":         "timeout=5",
+					"Proxy-Authenticate": "Basic realm=\"smuggled\"",
+					"X-Served-By":        "traject",
+				}},
+			},
+		},
+	}})
+
+	h := &Handler{Rules: engine, Transport: &http.Transport{}, Logger: discardLogger()}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+
+	resp := rawProxyRequest(t, proxySrv.Listener.Addr().String(), "http://"+upstreamAddr+"/", upstreamAddr)
+
+	for _, name := range []string{"Keep-Alive", "Proxy-Authenticate"} {
+		if got := resp.Header.Get(name); got != "" {
+			t.Errorf("client received hop-by-hop header %s = %q, want it stripped after injection", name, got)
+		}
+	}
+	if got := resp.Header.Get("X-Served-By"); got != "traject" {
+		t.Errorf("X-Served-By = %q, want %q: stripping must not drop ordinary injected headers", got, "traject")
 	}
 }
 

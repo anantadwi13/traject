@@ -14,12 +14,24 @@ func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	hostname := hostOnly(r.Host)
 
-	decision := h.Rules.Lookup("http", hostname, r.URL.Path, r.Method)
+	// A forward proxy also receives absolute-form request URIs ("GET
+	// https://host/path HTTP/1.1", with no CONNECT), and RoundTrip below
+	// honors r.URL.Scheme — so such a request really is forwarded over
+	// HTTPS and must be matched as https, or a client could bypass a
+	// `proto: https` rule just by writing the scheme into the request
+	// line. An empty scheme means a relative-form request line, i.e. the
+	// ordinary plain-HTTP proxy case.
+	proto := "http"
+	if s := strings.ToLower(r.URL.Scheme); s != "" {
+		proto = s
+	}
+
+	decision := h.Rules.Lookup(proto, hostname, r.URL.Path, r.Method)
 
 	if decision.Action == rules.ActionReject {
 		LogRequest(h.Logger, RequestLog{
 			Method:      r.Method,
-			Scheme:      "http",
+			Scheme:      proto,
 			Host:        hostname,
 			MatchedRule: decision.Pattern,
 			Status:      http.StatusForbidden,
@@ -59,7 +71,7 @@ func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 
 	LogRequest(h.Logger, RequestLog{
 		Method:        r.Method,
-		Scheme:        "http",
+		Scheme:        proto,
 		Host:          hostname,
 		MatchedRule:   decision.Pattern,
 		Status:        resp.StatusCode,

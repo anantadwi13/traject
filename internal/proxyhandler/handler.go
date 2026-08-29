@@ -3,6 +3,7 @@ package proxyhandler
 import (
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/anantadwi13/traject/internal/ca"
 	"github.com/anantadwi13/traject/internal/rules"
@@ -16,6 +17,13 @@ type Handler struct {
 	Leafs     *ca.LeafManager
 	Tunnels   *TunnelRegistry
 	Logger    *slog.Logger
+
+	// Bounds on draining a rejected request's body inside a CONNECT
+	// tunnel; zero means the package defaults (see connect.go). Kept
+	// unexported: they exist so tests can exercise the oversized/stalled
+	// drain path without waiting on the production-sized limits.
+	rejectDrainLimit   int64
+	rejectDrainTimeout time.Duration
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
