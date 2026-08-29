@@ -1,4 +1,14 @@
 rules:
-  - match: "echoserver"
-    headers:
-      X-Traject-Test: "injected"
+  - match:
+      host: "echoserver"
+      path: "/reject-check"
+    action: reject
+  - match:
+      host: "echoserver"
+    inject:
+      request:
+        headers:
+          X-Traject-Test: "injected"
+      response:
+        headers:
+          X-Traject-Response-Test: "injected-response"

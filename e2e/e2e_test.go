@@ -94,3 +94,40 @@ func TestE2E_HTTPSRequestGetsHeaderInjectedThroughMITM(t *testing.T) {
 		t.Errorf("Headers[X-Traject-Test] = %v, want [injected]", got)
 	}
 }
+
+func TestE2E_RejectRuleReturnsForbidden(t *testing.T) {
+	echoHost := os.Getenv("ECHOSERVER_HOST")
+	if echoHost == "" {
+		t.Fatal("ECHOSERVER_HOST must be set")
+	}
+	client := proxyClient(t, os.Getenv("TRAJECT_CA_PATH"))
+
+	resp, err := client.Get("http://" + echoHost + ":8080/reject-check")
+	if err != nil {
+		t.Fatalf("GET /reject-check: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusForbidden)
+	}
+}
+
+func TestE2E_ResponseHeaderInjected(t *testing.T) {
+	echoHost := os.Getenv("ECHOSERVER_HOST")
+	if echoHost == "" {
+		t.Fatal("ECHOSERVER_HOST must be set")
+	}
+	client := proxyClient(t, os.Getenv("TRAJECT_CA_PATH"))
+
+	resp, err := client.Get("http://" + echoHost + ":8080/http-check")
+	if err != nil {
+		t.Fatalf("GET /http-check: %v", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+
+	if got := resp.Header.Get("X-Traject-Response-Test"); got != "injected-response" {
+		t.Errorf("X-Traject-Response-Test = %q, want %q", got, "injected-response")
+	}
+}
