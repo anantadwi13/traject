@@ -16,6 +16,7 @@ func main() {
 	caKeyFile := flag.String("ca-key-file", "", "path to the CA private key (default: {data_dir}/ca.key)")
 	upstreamCADir := flag.String("upstream-ca-dir", "", "directory of extra PEM CA certs trusted for upstream connections")
 	reloadIntervalSeconds := flag.Int("reload-interval-seconds", DefaultReloadIntervalSeconds, "how often rules.yaml is polled for changes")
+	auditLog := flag.String("audit-log", "", "path to write per-request audit log lines to (default: stdout)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -39,6 +40,7 @@ func main() {
 		CAKeyFile:             *caKeyFile,
 		UpstreamCADir:         *upstreamCADir,
 		ReloadIntervalSeconds: *reloadIntervalSeconds,
+		AuditLogFile:          *auditLog,
 	}
 
 	if err := Run(ctx, dataDir, logger, opts, nil); err != nil {

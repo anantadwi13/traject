@@ -16,7 +16,11 @@ type Handler struct {
 	Transport *http.Transport
 	Leafs     *ca.LeafManager
 	Tunnels   *TunnelRegistry
-	Logger    *slog.Logger
+	// Logger receives every log tied to a client request: the per-request
+	// summary line (LogRequest), request-scoped errors (LogError), and the
+	// panic recovery below. Callers may point this at a dedicated audit
+	// log destination separate from general application logging.
+	Logger *slog.Logger
 
 	// Bounds on draining a rejected request's body inside a CONNECT
 	// tunnel; zero means the package defaults (see connect.go). Kept

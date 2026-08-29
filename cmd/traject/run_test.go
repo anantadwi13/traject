@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -13,11 +14,33 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/anantadwi13/traject/internal/ca"
 )
+
+// syncBuffer is a concurrency-safe bytes.Buffer, needed because the general
+// logger passed into Run may still be written to by the rules-reload
+// goroutine for a brief moment after Run returns.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func TestRun_GeneratesCAAndShutsDownGracefully(t *testing.T) {
 	dataDir := t.TempDir()
@@ -217,6 +240,131 @@ func TestRun_ShutdownDrainsInFlightRequest(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after context cancel")
+	}
+}
+
+func TestRun_DefaultAuditLogGoesToGeneralLogger(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "rules.yaml"), []byte("rules: []"), 0o644); err != nil {
+		t.Fatalf("write rules.yaml: %v", err)
+	}
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+
+	ready := make(chan string, 1)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(ctx, dataDir, logger, Options{ListenAddr: "127.0.0.1:0"}, ready)
+	}()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not become ready in time")
+	}
+
+	proxyURL, _ := url.Parse("http://" + addr)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	resp, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatalf("client.Get: %v", err)
+	}
+	resp.Body.Close()
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned error after shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after context cancel")
+	}
+
+	if !strings.Contains(logBuf.String(), `"msg":"request"`) {
+		t.Errorf("expected request log line on general logger when AuditLogFile unset, got: %s", logBuf.String())
+	}
+}
+
+func TestRun_AuditLogFileCapturesRequestLine(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "rules.yaml"), []byte("rules: []"), 0o644); err != nil {
+		t.Fatalf("write rules.yaml: %v", err)
+	}
+	auditLogPath := filepath.Join(dataDir, "audit.log")
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+
+	ready := make(chan string, 1)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(ctx, dataDir, logger, Options{ListenAddr: "127.0.0.1:0", AuditLogFile: auditLogPath}, ready)
+	}()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not become ready in time")
+	}
+
+	proxyURL, _ := url.Parse("http://" + addr)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	resp, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatalf("client.Get: %v", err)
+	}
+	resp.Body.Close()
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned error after shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after context cancel")
+	}
+
+	auditContent, err := os.ReadFile(auditLogPath)
+	if err != nil {
+		t.Fatalf("read audit log file: %v", err)
+	}
+	if !strings.Contains(string(auditContent), `"msg":"request"`) {
+		t.Errorf("expected request log line in audit log file, got: %s", auditContent)
+	}
+	if strings.Contains(logBuf.String(), `"msg":"request"`) {
+		t.Errorf("expected no request log line on general logger when AuditLogFile set, got: %s", logBuf.String())
+	}
+}
+
+func TestRun_AuditLogFileOpenFailureReturnsError(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "rules.yaml"), []byte("rules: []"), 0o644); err != nil {
+		t.Fatalf("write rules.yaml: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	badPath := filepath.Join(dataDir, "no-such-dir", "audit.log")
+
+	err := Run(context.Background(), dataDir, logger, Options{ListenAddr: "127.0.0.1:0", AuditLogFile: badPath}, nil)
+	if err == nil {
+		t.Fatal("expected Run to return an error for an unopenable audit log path")
 	}
 }
 

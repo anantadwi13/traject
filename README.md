@@ -22,6 +22,7 @@ Flags (all optional):
 -ca-key-file string                  path to the CA private key (default: {data_dir}/ca.key)
 -upstream-ca-dir string               directory of extra PEM CA certs trusted for upstream connections
 -reload-interval-seconds int         how often rules.yaml is polled for changes (default 5)
+-audit-log string                    path to write per-request audit log lines to (default: stdout)
 ```
 
 Or, to build `traject` plus the e2e-test-support binaries

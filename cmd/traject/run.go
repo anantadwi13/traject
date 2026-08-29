@@ -32,6 +32,11 @@ type Options struct {
 	CAKeyFile             string
 	UpstreamCADir         string
 	ReloadIntervalSeconds int
+	// AuditLogFile is the path per-request audit log lines (and the
+	// request-scoped errors alongside them) are written to. Empty means
+	// they go to the general logger passed into Run, same as everything
+	// else.
+	AuditLogFile string
 }
 
 // Run wires up and runs the proxy until ctx is canceled, then performs a
@@ -79,6 +84,16 @@ func Run(ctx context.Context, dataDir string, logger *slog.Logger, opts Options,
 		return fmt.Errorf("load upstream CA pool: %w", err)
 	}
 
+	auditLogger := logger
+	if opts.AuditLogFile != "" {
+		auditLogFile, err := os.OpenFile(opts.AuditLogFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return fmt.Errorf("open audit log file: %w", err)
+		}
+		defer auditLogFile.Close()
+		auditLogger = slog.New(slog.NewJSONHandler(auditLogFile, nil))
+	}
+
 	rulesPath := filepath.Join(dataDir, "rules.yaml")
 	rawRules, err := config.LoadRules(rulesPath)
 	if err != nil {
@@ -111,7 +126,7 @@ func Run(ctx context.Context, dataDir string, logger *slog.Logger, opts Options,
 		Transport: transport,
 		Leafs:     ca.NewLeafManager(rootCA),
 		Tunnels:   proxyhandler.NewTunnelRegistry(),
-		Logger:    logger,
+		Logger:    auditLogger,
 	}
 
 	listener, err := net.Listen("tcp", listenAddr)
