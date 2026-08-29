@@ -8,28 +8,37 @@ import (
 
 func TestEngine_LookupDelegatesToCurrentRuleSet(t *testing.T) {
 	rs, err := Compile(&config.RawRules{Rules: []config.RawRule{
-		{Match: "api.internal.com", Headers: map[string]string{"X-Env": "v1"}},
+		{
+			Match:  config.Matcher{Host: "api.internal.com"},
+			Inject: &config.InjectRule{Request: &config.InjectSpec{Headers: map[string]string{"X-Env": "v1"}}},
+		},
 	}})
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
 	e := NewEngine(rs)
 
-	headers, _, ok := e.Lookup("api.internal.com")
-	if !ok || headers.Get("X-Env") != "v1" {
-		t.Fatalf("Lookup before swap = %v, %v", headers, ok)
+	d := e.Lookup("http", "api.internal.com", "/", "GET")
+	if d.RequestHeaders.Get("X-Env") != "v1" {
+		t.Fatalf("Lookup before swap = %+v", d)
 	}
 }
 
 func TestEngine_SwapReplacesActiveRuleSet(t *testing.T) {
 	rsV1, err := Compile(&config.RawRules{Rules: []config.RawRule{
-		{Match: "api.internal.com", Headers: map[string]string{"X-Env": "v1"}},
+		{
+			Match:  config.Matcher{Host: "api.internal.com"},
+			Inject: &config.InjectRule{Request: &config.InjectSpec{Headers: map[string]string{"X-Env": "v1"}}},
+		},
 	}})
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
 	rsV2, err := Compile(&config.RawRules{Rules: []config.RawRule{
-		{Match: "api.internal.com", Headers: map[string]string{"X-Env": "v2"}},
+		{
+			Match:  config.Matcher{Host: "api.internal.com"},
+			Inject: &config.InjectRule{Request: &config.InjectSpec{Headers: map[string]string{"X-Env": "v2"}}},
+		},
 	}})
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
@@ -38,8 +47,8 @@ func TestEngine_SwapReplacesActiveRuleSet(t *testing.T) {
 
 	e.Swap(rsV2)
 
-	headers, _, ok := e.Lookup("api.internal.com")
-	if !ok || headers.Get("X-Env") != "v2" {
-		t.Fatalf("Lookup after swap = %v, %v, want v2", headers, ok)
+	d := e.Lookup("http", "api.internal.com", "/", "GET")
+	if d.RequestHeaders.Get("X-Env") != "v2" {
+		t.Fatalf("Lookup after swap = %+v, want v2", d)
 	}
 }
