@@ -1,7 +1,96 @@
 # traject
 
-A Go forward proxy that injects/overwrites HTTP headers per destination
-domain, with HTTPS interception via a locally-managed CA.
+A Go forward proxy that injects or overwrites HTTP headers on outbound
+requests, based on rules keyed by destination domain. HTTPS traffic is
+intercepted (MITM) using a locally-managed CA, so header injection also
+works for encrypted requests.
 
 See `docs/superpowers/specs/2026-08-29-traject-proxy-design.md` for the
 full design.
+
+## Build and run
+
+```bash
+go build -o traject ./cmd/traject
+TRAJECT_DATA_DIR=~/.traject ./traject
+```
+
+`TRAJECT_DATA_DIR` defaults to `~/.traject` if unset. On first run,
+traject creates that directory and generates a CA (`ca.crt`, `ca.key`)
+inside it if one doesn't already exist.
+
+## Configuration
+
+`{data_dir}/config.yaml` (read once at startup):
+```yaml
+listen_addr: ":8080"
+ca_cert_file: ""              # optional override; default: {data_dir}/ca.crt
+ca_key_file: ""                # optional override; default: {data_dir}/ca.key
+upstream_ca_dir: ""            # optional; extra trusted CAs for verifying upstream TLS
+reload_interval_seconds: 5     # how often rules.yaml is polled for changes
+```
+
+`{data_dir}/rules.yaml` (hot-reloaded, polled every `reload_interval_seconds`):
+```yaml
+rules:
+  - match: "*.example.com"      # single-level wildcard subdomain match
+    headers:
+      X-Api-Key: "abc123"
+  - match: "api.internal.com"   # exact hostname match
+    headers:
+      Authorization: "Bearer xyz"
+      X-Env: "staging"
+```
+
+Rule headers always overwrite any client-supplied header of the same
+name. When multiple rules could match a host, the most specific one wins
+(exact match, then the longest matching wildcard).
+
+## Installing the CA on client VMs
+
+Clients must trust traject's CA to accept its MITM-generated certificates.
+Copy `{data_dir}/ca.crt` from the host running traject to each client VM,
+then install it into that VM's trust store:
+
+**Debian/Ubuntu:**
+```bash
+sudo cp ca.crt /usr/local/share/ca-certificates/traject.crt
+sudo update-ca-certificates
+```
+
+**RHEL/CentOS/Fedora:**
+```bash
+sudo cp ca.crt /etc/pki/ca-trust/source/anchors/traject.crt
+sudo update-ca-trust
+```
+
+**macOS:**
+```bash
+sudo security add-trusted-cert -d -r trustRoot \
+  -k /Library/Keychains/System.keychain ca.crt
+```
+
+**Windows (PowerShell, run as Administrator):**
+```powershell
+Import-Certificate -FilePath ca.crt -CertStoreLocation Cert:\LocalMachine\Root
+```
+
+Then point the client at the proxy via the standard proxy environment
+variables:
+```bash
+export HTTP_PROXY=http://<proxy-host>:8080
+export HTTPS_PROXY=http://<proxy-host>:8080
+```
+
+## Testing
+
+```bash
+go test ./... -race
+```
+
+## End-to-end test (Docker Compose)
+
+```bash
+docker compose -f docker-compose.e2e.yml up --build --abort-on-container-exit --exit-code-from e2e-runner
+docker compose -f docker-compose.e2e.yml down -v
+```
