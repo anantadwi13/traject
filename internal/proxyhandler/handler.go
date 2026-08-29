@@ -31,8 +31,3 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.handlePlainHTTP(w, r)
 }
-
-// handleConnect will be implemented in Task 11.
-func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
-	http.Error(w, "CONNECT not yet implemented", http.StatusNotImplemented)
-}
