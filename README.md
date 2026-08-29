@@ -38,24 +38,43 @@ reload_interval_seconds: 5     # how often rules.yaml is polled for changes
 
 `{data_dir}/rules.yaml` (hot-reloaded, polled every `reload_interval_seconds`):
 ```yaml
+default_action: allow           # optional; "allow" (default) or "reject" for unmatched requests
+
 rules:
-  - match: "*.example.com"      # single-level wildcard subdomain match
-    headers:
-      X-Api-Key: "abc123"
-  - match: "api.internal.com"   # exact hostname match
-    headers:
-      Authorization: "Bearer xyz"
-      X-Env: "staging"
+  - match:
+      proto: https                # optional: "http" or "https"; omitted = both
+      host: "*.example.com"       # optional: exact hostname or *.wildcard; omitted = any host
+      path: /v1/users              # optional: prefix match; omitted = all paths
+      path_case_sensitive: false   # optional, default false (case-insensitive prefix match)
+      methods: [GET, POST]         # optional: omitted = all methods
+    action: allow                  # optional: "allow" (default) or "reject"
+    inject:
+      request:
+        headers:
+          X-Api-Key: "abc123"
+      response:
+        headers:
+          X-Served-By: "traject"
+
+  # host-agnostic rule: reject DELETE on any host
+  - match:
+      methods: [DELETE]
+    action: reject
 ```
 
-`*.example.com` matches exactly one extra label: `foo.example.com`
-matches, but `example.com` and `a.b.example.com` do not. Give the apex
-domain (or a deeper level) its own rule if it should also match.
-Hostnames are matched case-insensitively.
+`match.host` supports the same wildcard as before (`*.example.com` matches
+`foo.example.com`, not `example.com` or `a.b.example.com`), and can be
+omitted entirely to match any host. `match.path` is a case-insensitive
+prefix match by default (`match.path_case_sensitive: true` opts into
+exact-case matching). Rules are evaluated in file order — the first rule
+whose `proto`/`host`/`path`/`methods` all match wins, so put more specific
+rules earlier in the file. If no rule matches, `default_action` applies
+(default `allow`).
 
-Rule headers always overwrite any client-supplied header of the same
-name. When multiple rules could match a host, the most specific one wins
-(exact match, then the longest matching wildcard).
+A rule with neither `action` nor `inject` is still useful: it matches (and
+its position/pattern shows up in `matched_rule` in the request logs) but
+has no effect, which is a lightweight way to check a rule's match
+conditions against real traffic before adding enforcement.
 
 ## Security
 

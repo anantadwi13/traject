@@ -34,10 +34,14 @@ Five independently-testable components, one package each:
   `rules.yaml` (initial load; polling is done elsewhere). Pure types +
   loading, no runtime behavior.
 - **`internal/rules`** — `RuleEngine` holds the compiled rule set behind
-  `atomic.Pointer[RuleSet]`: exact-match map + wildcard list sorted by
-  specificity. `Lookup(hostname)` never locks. `reload.go` polls
-  `rules.yaml`'s mtime on a ticker and atomically swaps in a newly compiled
-  set on change; a bad reload logs and keeps the previous set.
+  `atomic.Pointer[RuleSet]`: an ordered slice of compiled rules, each
+  matching on protocol/host/path/methods (any dimension may be omitted to
+  match everything). `Lookup(proto, hostname, path, method)` scans in file
+  order — the first full match wins — and never locks; a match yields an
+  allow/reject `Decision` with optional request/response header injection.
+  `reload.go` polls `rules.yaml`'s mtime on a ticker and atomically swaps
+  in a newly compiled set on change; a bad reload logs and keeps the
+  previous set.
 - **`internal/ca`** — CA Manager. `ca.go`: load-or-generate the root CA
   (RSA 2048, self-signed, ~10y). `leaf.go`: per-hostname ECDSA P-256 leaf
   cert signing, cached in-memory (`map[string]*tls.Certificate` +
@@ -50,8 +54,9 @@ Five independently-testable components, one package each:
   ["http/1.1"]`, loop reading requests off the tunnel, forward upstream to
   the CONNECT target's actual host:port) and everything else to `http.go`
   (plain HTTP: rewrite headers, forward via a shared `http.Transport`).
-  `headers.go` holds the shared inject/hop-by-hop-strip logic used by both
-  paths. `counting.go` wraps request/response bodies in byte-counting
+  `headers.go` holds the shared inject/hop-by-hop-strip logic, applied to
+  both request and response headers, used by both paths; a `reject`
+  decision short-circuits before the upstream round trip. `counting.go` wraps request/response bodies in byte-counting
   `io.Reader`/`io.Writer` (streamed, never buffered). `tunnels.go` tracks
   hijacked CONNECT tunnels in a registry so shutdown can force-close them
   (they're invisible to `http.Server.Shutdown`). `logging.go` emits the
@@ -63,9 +68,11 @@ Five independently-testable components, one package each:
   params exist so `run_test.go` can start a real instance on an ephemeral
   port in-process.
 
-**Data flow:** `Listener → Handler → RuleEngine.Lookup(hostname) → inject
-headers → strip hop-by-hop headers → http.Transport.RoundTrip → response
-copied back to client`. The HTTPS/CONNECT path adds a TLS-termination step
+**Data flow:** `Listener → Handler → RuleEngine.Lookup(proto, host, path,
+method) → allow: inject request headers → strip hop-by-hop headers →
+http.Transport.RoundTrip → inject response headers → strip hop-by-hop
+headers → response copied back to client` (reject: respond `403` without
+contacting upstream). The HTTPS/CONNECT path adds a TLS-termination step
 via the CA Manager before that same per-request logic runs, once per tunnel,
 looping to handle keep-alive.
 
