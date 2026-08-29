@@ -1,11 +1,14 @@
 package proxyhandler
 
 import (
+	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/anantadwi13/traject/internal/config"
@@ -54,6 +57,50 @@ func TestHandlePlainHTTP_InjectsAndOverwritesHeaders(t *testing.T) {
 
 	req, _ := http.NewRequest(http.MethodGet, upstream.URL, nil)
 	req.Header.Set("X-Api-Key", "client-value")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if received.Get("X-Api-Key") != "rule-value" {
+		t.Errorf("upstream received X-Api-Key = %q, want %q", received.Get("X-Api-Key"), "rule-value")
+	}
+}
+
+// TestHandlePlainHTTP_MatchesMixedCaseHostAgainstLowercaseRule guards
+// against a silent fail-open: hostnames are case-insensitive, so a
+// request for "EXAMPLE.COM" must still match a rule configured as
+// "example.com". A miss here would forward the request without its rule
+// headers and log exactly like a legitimately-unmatched host.
+func TestHandlePlainHTTP_MatchesMixedCaseHostAgainstLowercaseRule(t *testing.T) {
+	var received http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	engine := newTestEngine(t, &config.RawRules{Rules: []config.RawRule{
+		{Match: "example.com", Headers: map[string]string{"X-Api-Key": "rule-value"}},
+	}})
+
+	// Route the named host to the local upstream without touching DNS.
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		},
+	}
+	h := &Handler{Rules: engine, Transport: transport, Logger: discardLogger()}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+	client := proxyClient(t, proxySrv.URL)
+
+	req, _ := http.NewRequest(http.MethodGet, "http://EXAMPLE.COM/", nil)
+	if req.Host != "" && !strings.EqualFold(req.Host, "EXAMPLE.COM") {
+		t.Fatalf("test setup: req.Host = %q", req.Host)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {

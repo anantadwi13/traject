@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -53,10 +54,17 @@ func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// hostOnly strips an optional ":port" suffix from a host[:port] string.
+// hostOnly strips an optional ":port" suffix from a host[:port] string and
+// lowercases the result. Hostnames are case-insensitive, so normalizing
+// here (and in rules.Compile) keeps a request for "API.Internal.COM" from
+// silently missing a rule configured as "api.internal.com" — a miss that
+// would forward the request without its rule headers and log identically
+// to a legitimately-unmatched host. Used by both the plain-HTTP and the
+// CONNECT path.
 func hostOnly(hostport string) string {
-	if host, _, err := net.SplitHostPort(hostport); err == nil {
-		return host
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
 	}
-	return hostport
+	return strings.ToLower(host)
 }

@@ -33,8 +33,13 @@ func Compile(raw *config.RawRules) (*RuleSet, error) {
 			headers.Set(k, v)
 		}
 
-		if strings.HasPrefix(r.Match, "*.") {
-			suffix := r.Match[1:] // ".example.com"
+		// Hostnames are case-insensitive: normalize the configured pattern
+		// so it can be compared against the equally-normalized hostname
+		// from the request (see Lookup).
+		match := strings.ToLower(r.Match)
+
+		if strings.HasPrefix(match, "*.") {
+			suffix := match[1:] // ".example.com"
 			if suffix == "." {
 				return nil, fmt.Errorf("invalid wildcard match %q: no domain after \"*.\"", r.Match)
 			}
@@ -46,11 +51,11 @@ func Compile(raw *config.RawRules) (*RuleSet, error) {
 			continue
 		}
 
-		if strings.Contains(r.Match, "*") {
+		if strings.Contains(match, "*") {
 			return nil, fmt.Errorf("invalid match %q: wildcard must be a single leading \"*.\" segment", r.Match)
 		}
 
-		rs.exact[r.Match] = headers
+		rs.exact[match] = headers
 	}
 
 	sort.Slice(rs.wildcard, func(i, j int) bool {
@@ -68,12 +73,23 @@ func (rs *RuleSet) Lookup(hostname string) (http.Header, string, bool) {
 	}
 
 	for _, w := range rs.wildcard {
-		if strings.HasSuffix(hostname, w.suffix) {
+		if matchesWildcard(hostname, w.suffix) {
 			return w.headers, w.pattern, true
 		}
 	}
 
 	return nil, "", false
+}
+
+// matchesWildcard reports whether hostname is exactly one label deeper
+// than suffix (".example.com"). "foo.example.com" matches; the apex
+// "example.com" and the deeper "a.b.example.com" do not.
+func matchesWildcard(hostname, suffix string) bool {
+	if !strings.HasSuffix(hostname, suffix) {
+		return false
+	}
+	label := hostname[:len(hostname)-len(suffix)]
+	return label != "" && !strings.Contains(label, ".")
 }
 
 // Len returns the total number of rules in the set, for logging.

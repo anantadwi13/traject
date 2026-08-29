@@ -33,7 +33,7 @@ reload_interval_seconds: 5     # how often rules.yaml is polled for changes
 `{data_dir}/rules.yaml` (hot-reloaded, polled every `reload_interval_seconds`):
 ```yaml
 rules:
-  - match: "*.example.com"      # wildcard subdomain match (any depth)
+  - match: "*.example.com"      # single-level wildcard subdomain match
     headers:
       X-Api-Key: "abc123"
   - match: "api.internal.com"   # exact hostname match
@@ -42,9 +42,34 @@ rules:
       X-Env: "staging"
 ```
 
+`*.example.com` matches exactly one extra label: `foo.example.com`
+matches, but `example.com` and `a.b.example.com` do not. Give the apex
+domain (or a deeper level) its own rule if it should also match.
+Hostnames are matched case-insensitively.
+
 Rule headers always overwrite any client-supplied header of the same
 name. When multiple rules could match a host, the most specific one wins
 (exact match, then the longest matching wildcard).
+
+## Security
+
+traject attaches configured credentials (API keys, bearer tokens) to
+outbound requests on behalf of whoever connects to it, and it has **no
+built-in client authentication**. Anyone who can reach the listening port
+can have traject attach your secrets to their own requests to any host
+matching a configured rule.
+
+- **Bind it to a trusted interface and firewall it.** The default
+  `listen_addr: ":8080"` binds *all* interfaces. Set `listen_addr` to a
+  specific private address (e.g. `127.0.0.1:8080` for local-only use, or
+  a private-network address), and restrict access to just the client
+  machines that are supposed to use the proxy. Never expose traject on a
+  public interface.
+- **Protect `rules.yaml`.** It holds credentials in plaintext; give it
+  `chmod 0600` and restrict the data directory to the user running
+  traject.
+- **Protect `ca.key`.** Anyone holding it can forge certificates that
+  every client with the CA installed will trust.
 
 ## Installing the CA on client VMs
 
