@@ -921,6 +921,8 @@ package ca
 
 import (
 	"crypto/x509"
+	"encoding/pem"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -1008,7 +1010,42 @@ func TestLoadOrGenerate_LoadsExisting(t *testing.T) {
 		t.Error("second load did not return the same CA")
 	}
 }
+
+func TestLoad_AcceptsPKCS8EncodedKey(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "ca.crt")
+	keyPath := filepath.Join(dir, "ca.key")
+
+	original, err := Generate()
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: original.Cert.Raw})
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+
+	pkcs8Bytes, err := x509.MarshalPKCS8PrivateKey(original.Key)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8Bytes})
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	loaded, err := Load(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Key.N.Cmp(original.Key.N) != 0 {
+		t.Error("loaded PKCS8 key does not match original")
+	}
+}
 ```
+
+This covers both CA key formats a user might bring: `Save` always writes PKCS1 (so our own round-trip is unaffected), while `TestLoad_AcceptsPKCS8EncodedKey` proves `Load` also accepts a PKCS8-encoded key, since a user-supplied CA is not guaranteed to use PKCS1.
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
@@ -1105,12 +1142,30 @@ func Load(certPath, keyPath string) (*CA, error) {
 	if keyBlock == nil {
 		return nil, fmt.Errorf("decode CA key PEM from %s: no PEM block found", keyPath)
 	}
-	key, err := x509.ParsePKCS1PrivateKey(keyBlock.Bytes)
+	key, err := parseRSAPrivateKey(keyBlock.Bytes)
 	if err != nil {
 		return nil, fmt.Errorf("parse CA key: %w", err)
 	}
 
 	return &CA{Cert: cert, Key: key}, nil
+}
+
+// parseRSAPrivateKey accepts both PKCS1 ("RSA PRIVATE KEY") and PKCS8
+// ("PRIVATE KEY") encoded RSA private keys, since a user-supplied
+// "bring your own CA" key may be in either format.
+func parseRSAPrivateKey(der []byte) (*rsa.PrivateKey, error) {
+	if key, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+		return key, nil
+	}
+	key, err := x509.ParsePKCS8PrivateKey(der)
+	if err != nil {
+		return nil, fmt.Errorf("not a valid PKCS1 or PKCS8 RSA private key: %w", err)
+	}
+	rsaKey, ok := key.(*rsa.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("key is not an RSA private key")
+	}
+	return rsaKey, nil
 }
 
 // Save writes the CA's certificate and private key as PEM files. The key
@@ -1203,6 +1258,7 @@ package ca
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1249,6 +1305,35 @@ func TestSignLeaf_VerifiesAgainstCA(t *testing.T) {
 	roots.AddCert(c.Cert)
 	if _, err := cert.Verify(x509.VerifyOptions{DNSName: "api.example.com", Roots: roots}); err != nil {
 		t.Errorf("leaf did not verify against CA: %v", err)
+	}
+}
+
+func TestSignLeaf_SetsIPAddressesForIPLiteralHostname(t *testing.T) {
+	c, err := Generate()
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	leaf, err := c.SignLeaf("127.0.0.1")
+	if err != nil {
+		t.Fatalf("SignLeaf: %v", err)
+	}
+
+	cert, err := x509.ParseCertificate(leaf.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse leaf: %v", err)
+	}
+	if len(cert.IPAddresses) != 1 || !cert.IPAddresses[0].Equal(net.ParseIP("127.0.0.1")) {
+		t.Errorf("IPAddresses = %v, want [127.0.0.1]", cert.IPAddresses)
+	}
+	if len(cert.DNSNames) != 0 {
+		t.Errorf("DNSNames = %v, want empty for an IP-literal hostname", cert.DNSNames)
+	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(c.Cert)
+	if _, err := cert.Verify(x509.VerifyOptions{DNSName: "127.0.0.1", Roots: roots}); err != nil {
+		t.Errorf("leaf did not verify for IP literal: %v", err)
 	}
 }
 
@@ -1337,6 +1422,7 @@ import (
 	"crypto/x509/pkix"
 	"fmt"
 	"math/big"
+	"net"
 	"sync"
 	"time"
 
@@ -1365,11 +1451,18 @@ func (c *CA) SignLeaf(hostname string) (*tls.Certificate, error) {
 	template := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: hostname},
-		DNSNames:     []string{hostname},
 		NotBefore:    notBefore,
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	// Go's TLS verification checks IPAddresses (not DNSNames) when the
+	// name being verified is an IP literal — relevant for tests and any
+	// upstream reached by IP rather than hostname.
+	if ip := net.ParseIP(hostname); ip != nil {
+		template.IPAddresses = []net.IP{ip}
+	} else {
+		template.DNSNames = []string{hostname}
 	}
 
 	leafDER, err := x509.CreateCertificate(rand.Reader, template, c.Cert, &key.PublicKey, c.Key)
@@ -2418,7 +2511,7 @@ git commit -m "feat: add plain HTTP proxy request handler"
 
 **Interfaces:**
 - Consumes: `Handler` (Task 10), `ca.LeafManager.GetCertificate` (Task 6), `TunnelRegistry.Add`/`Remove` (Task 9), `InjectHeaders`/`StripHopByHopHeaders`/`CountingReader`/`LogRequest`/`LogError`/`hostOnly` (Tasks 8, 10).
-- Produces: `(*Handler) handleConnect(w http.ResponseWriter, r *http.Request)` (unexported), wired into `ServeHTTP` (already dispatches to it from Task 10). Used by Task 12 (`cmd/traject` wiring) only indirectly, via `Handler.ServeHTTP`.
+- Produces: `(*Handler) handleConnect(w http.ResponseWriter, r *http.Request)` (unexported), wired into `ServeHTTP` (already dispatches to it from Task 10); `ensurePort(hostport, defaultPort string) string` (unexported helper — preserves the CONNECT target's port for the upstream dial, since rule matching and the leaf cert both use the bare hostname but the actual TLS connection to the real destination must use its real port, not always 443). Used by Task 12 (`cmd/traject` wiring) only indirectly, via `Handler.ServeHTTP`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2483,7 +2576,7 @@ func TestHandleConnect_InjectsHeadersThroughTunnel(t *testing.T) {
 		TLSClientConfig: &tls.Config{RootCAs: clientPool},
 	}}
 
-	req, _ := http.NewRequest(http.MethodGet, "https://"+upstreamHost+"/", nil)
+	req, _ := http.NewRequest(http.MethodGet, upstream.URL, nil)
 	req.Header.Set("X-Api-Key", "client-value")
 
 	resp, err := client.Do(req)
@@ -2509,7 +2602,6 @@ func TestHandleConnect_StripsHopByHopHeaders(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	upstreamHost := hostOnly(upstream.Listener.Addr().String())
 	testCA, err := ca.Generate()
 	if err != nil {
 		t.Fatalf("ca.Generate: %v", err)
@@ -2536,7 +2628,7 @@ func TestHandleConnect_StripsHopByHopHeaders(t *testing.T) {
 		TLSClientConfig: &tls.Config{RootCAs: clientPool},
 	}}
 
-	req, _ := http.NewRequest(http.MethodGet, "https://"+upstreamHost+"/", nil)
+	req, _ := http.NewRequest(http.MethodGet, upstream.URL, nil)
 	req.Header.Set("Proxy-Authorization", "Basic client-secret")
 
 	resp, err := client.Do(req)
@@ -2561,7 +2653,6 @@ func TestHandleConnect_LogsRequestAndResponseByteCounts(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	upstreamHost := hostOnly(upstream.Listener.Addr().String())
 	testCA, err := ca.Generate()
 	if err != nil {
 		t.Fatalf("ca.Generate: %v", err)
@@ -2591,7 +2682,7 @@ func TestHandleConnect_LogsRequestAndResponseByteCounts(t *testing.T) {
 		TLSClientConfig: &tls.Config{RootCAs: clientPool},
 	}}
 
-	req, _ := http.NewRequest(http.MethodPost, "https://"+upstreamHost+"/", strings.NewReader(requestBody))
+	req, _ := http.NewRequest(http.MethodPost, upstream.URL, strings.NewReader(requestBody))
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("client.Do: %v", err)
@@ -2639,6 +2730,10 @@ import (
 func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context() // tied to http.Server.BaseContext; canceled on shutdown
 	hostname := hostOnly(r.Host)
+	// upstreamAddr keeps the CONNECT target's port (defaulting to 443 if
+	// somehow absent) — hostname alone would make RoundTrip default to
+	// 443 even when the client CONNECTed to a non-standard HTTPS port.
+	upstreamAddr := ensurePort(r.Host, "443")
 
 	leaf, err := h.Leafs.GetCertificate(hostname)
 	if err != nil {
@@ -2689,15 +2784,27 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 		req.RemoteAddr = tlsConn.RemoteAddr().String()
 		req = req.WithContext(ctx) // so RoundTrip below honors server shutdown
 
-		if h.serveTunnelRequest(tlsConn, req, hostname) {
+		if h.serveTunnelRequest(tlsConn, req, hostname, upstreamAddr) {
 			return
 		}
 	}
 }
 
+// ensurePort returns hostport unchanged if it already has a ":port"
+// suffix, or with defaultPort appended otherwise. CONNECT targets should
+// always include a port, but this defends against a malformed one.
+func ensurePort(hostport, defaultPort string) string {
+	if _, _, err := net.SplitHostPort(hostport); err == nil {
+		return hostport
+	}
+	return net.JoinHostPort(hostport, defaultPort)
+}
+
 // serveTunnelRequest handles one HTTP request inside an established MITM
-// tunnel. It returns true if the tunnel should be closed.
-func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hostname string) bool {
+// tunnel. It returns true if the tunnel should be closed. hostname (bare,
+// no port) is used for rule matching and logging; upstreamAddr (with
+// port) is used for the actual upstream dial.
+func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hostname, upstreamAddr string) bool {
 	start := time.Now()
 
 	headers, pattern, matched := h.Rules.Lookup(hostname)
@@ -2707,7 +2814,7 @@ func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hos
 	StripHopByHopHeaders(req.Header)
 
 	req.URL.Scheme = "https"
-	req.URL.Host = hostname
+	req.URL.Host = upstreamAddr
 	req.RequestURI = ""
 
 	reqCounter := &CountingReader{Reader: req.Body}
