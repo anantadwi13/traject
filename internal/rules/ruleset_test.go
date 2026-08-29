@@ -211,7 +211,7 @@ func TestLookup_FileOrderPrecedenceFirstMatchWins(t *testing.T) {
 			Inject: &config.InjectRule{Request: &config.InjectSpec{Headers: map[string]string{"X-Env": "broad"}}},
 		},
 		{
-			Match:  config.Matcher{Host: "*.sub.example.com"},
+			Match:  config.Matcher{Host: "*.example.com", Path: "/admin"},
 			Inject: &config.InjectRule{Request: &config.InjectSpec{Headers: map[string]string{"X-Env": "specific"}}},
 		},
 	}})
@@ -219,9 +219,10 @@ func TestLookup_FileOrderPrecedenceFirstMatchWins(t *testing.T) {
 		t.Fatalf("Compile: %v", err)
 	}
 
-	// Even though "*.sub.example.com" is the more specific pattern, the
-	// broader rule is listed first and wins under file-order precedence.
-	d := rs.Lookup("http", "foo.example.com", "/", "GET")
+	// Even though the second rule is more specific (adds a path
+	// restriction), the broader rule is listed first and wins under
+	// file-order precedence: both rules match "foo.example.com" + "/admin".
+	d := rs.Lookup("http", "foo.example.com", "/admin", "GET")
 	if d.RequestHeaders.Get("X-Env") != "broad" {
 		t.Errorf("X-Env = %q, want %q (first rule in file order wins)", d.RequestHeaders.Get("X-Env"), "broad")
 	}
