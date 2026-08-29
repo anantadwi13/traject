@@ -15,6 +15,7 @@ func TestLogRequest_EmitsExpectedFields(t *testing.T) {
 		Method:        "GET",
 		Scheme:        "https",
 		Host:          "api.example.com",
+		Path:          "/v1/users",
 		MatchedRule:   "*.example.com",
 		Status:        200,
 		LatencyMs:     42,
@@ -32,6 +33,7 @@ func TestLogRequest_EmitsExpectedFields(t *testing.T) {
 		"method":       "GET",
 		"scheme":       "https",
 		"host":         "api.example.com",
+		"path":         "/v1/users",
 		"matched_rule": "*.example.com",
 		"remote_addr":  "10.0.0.1:5555",
 	}

@@ -7,6 +7,7 @@ type RequestLog struct {
 	Method        string
 	Scheme        string
 	Host          string
+	Path          string
 	MatchedRule   string
 	Status        int
 	LatencyMs     int64
@@ -25,6 +26,7 @@ func LogRequest(logger *slog.Logger, rl RequestLog) {
 		"method", rl.Method,
 		"scheme", rl.Scheme,
 		"host", rl.Host,
+		"path", rl.Path,
 		"matched_rule", matched,
 		"status", rl.Status,
 		"latency_ms", rl.LatencyMs,
