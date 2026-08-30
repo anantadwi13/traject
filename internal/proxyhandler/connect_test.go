@@ -694,3 +694,52 @@ func TestHandleConnect_InjectsResponseHeaders(t *testing.T) {
 		t.Errorf("X-Served-By = %q, want %q", got, "traject")
 	}
 }
+
+func TestServeTunnelRequest_LogsTransparentFlag(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamAddr := upstream.Listener.Addr().String()
+	hostname := hostOnly(upstreamAddr)
+
+	upstreamPool := x509.NewCertPool()
+	upstreamPool.AddCert(upstream.Certificate())
+
+	h := &Handler{
+		Rules:     newTestEngine(t, &config.RawRules{}),
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: upstreamPool}},
+		Logger:    logger,
+	}
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { clientConn.Close() })
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+
+	done := make(chan struct{})
+	go func() {
+		h.serveTunnelRequest(serverConn, req, hostname, upstreamAddr, true)
+		close(done)
+	}()
+
+	resp, err := http.ReadResponse(bufio.NewReader(clientConn), req)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	<-done
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	var entry map[string]interface{}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &entry); err != nil {
+		t.Fatalf("unmarshal log line: %v", err)
+	}
+	if entry["transparent"] != true {
+		t.Errorf("transparent = %v, want true", entry["transparent"])
+	}
+}

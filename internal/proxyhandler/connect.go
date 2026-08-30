@@ -2,6 +2,7 @@ package proxyhandler
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"io"
 	"net"
@@ -74,11 +75,24 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.serveTunnel(ctx, tlsConn, hostname, upstreamAddr, false)
+}
+
+// serveTunnel drives one already TLS-terminated tunnel connection: it
+// reads HTTP requests off it one at a time and serves each through
+// serveTunnelRequest, until the client stops sending requests, an error
+// occurs, or the tunnel is closed. hostname/upstreamAddr/transparent are
+// forwarded unchanged to serveTunnelRequest for rule matching, dialing,
+// and audit logging. Used by both handleConnect (CONNECT-target-based
+// handshake, transparent=false) and the transparent-TLS path in
+// transparent.go (SNI-based handshake, transparent=true) — from here on
+// the two are identical.
+func (h *Handler) serveTunnel(ctx context.Context, tlsConn net.Conn, hostname, upstreamAddr string, transparent bool) {
 	reader := bufio.NewReader(tlsConn)
 	for {
 		// Bound how long the tunnel may sit waiting for the next request:
-		// a client that CONNECTs and then goes silent would otherwise park
-		// this goroutine, its file descriptor and its tunnel-registry
+		// a client that connects and then goes silent would otherwise
+		// park this goroutine, its file descriptor and its tunnel-registry
 		// entry forever.
 		tlsConn.SetReadDeadline(time.Now().Add(tunnelIdleTimeout))
 
@@ -97,7 +111,7 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 		req.RemoteAddr = tlsConn.RemoteAddr().String()
 		req = req.WithContext(ctx) // so RoundTrip below honors server shutdown
 
-		if h.serveTunnelRequest(tlsConn, req, hostname, upstreamAddr) {
+		if h.serveTunnelRequest(tlsConn, req, hostname, upstreamAddr, transparent) {
 			return
 		}
 	}
@@ -117,7 +131,7 @@ func ensurePort(hostport, defaultPort string) string {
 // tunnel. It returns true if the tunnel should be closed. hostname (bare,
 // no port) is used for rule matching and logging; upstreamAddr (with
 // port) is used for the actual upstream dial.
-func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hostname, upstreamAddr string) bool {
+func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hostname, upstreamAddr string, transparent bool) bool {
 	start := time.Now()
 
 	decision := h.Rules.Lookup("https", hostname, req.URL.Path, req.Method)
@@ -155,6 +169,7 @@ func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hos
 			Status:      http.StatusForbidden,
 			LatencyMs:   time.Since(start).Milliseconds(),
 			RemoteAddr:  req.RemoteAddr,
+			Transparent: transparent,
 		})
 		writeErrorResponse(clientConn, http.StatusForbidden)
 		// A rejected request on its own does not end the tunnel, but an
@@ -202,6 +217,7 @@ func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hos
 		RemoteAddr:    req.RemoteAddr,
 		RequestBytes:  reqCounter.N,
 		ResponseBytes: respCounter.N,
+		Transparent:   transparent,
 	})
 
 	return false
