@@ -49,7 +49,13 @@ Accept() (background loop, decoupled from classification — see §3)
 **Transparent-TLS path**: `tls.Server` with `GetConfigForClient` — the
 stdlib parses the ClientHello for us and hands back `ClientHelloInfo.ServerName`
 (SNI), which becomes `hostname`; we fetch/issue the matching leaf cert from
-the existing `ca.LeafManager` exactly as `handleConnect` does. No SNI ⇒
+the existing `ca.LeafManager` exactly as `handleConnect` does, and the
+returned `*tls.Config` also pins `NextProtos: []string{"http/1.1"}`, exactly
+as `handleConnect`'s does — necessary here in particular, since a real
+transparently-redirected client is far more likely to offer ALPN `h2` than
+an explicit `CONNECT` client (confirmed in the POC's own curl output:
+`ALPN: curl offers h2,http/1.1`), and the tunnel loop only ever speaks
+HTTP/1.1 framing. No SNI ⇒
 `GetConfigForClient` returns an error ⇒ handshake fails ⇒ connection closed
 (same `client_tls_handshake` error/log path `handleConnect` already has).
 Once the handshake succeeds, the decrypted `*tls.Conn` is registered in the
@@ -78,10 +84,18 @@ Instead:
 - A background goroutine loops on the *real* listener's `Accept()` as fast
   as connections arrive — no peeking in this loop.
 - Each accepted connection gets its own goroutine that does the 1-byte peek
-  under a bounded deadline (same order as `ReadHeaderTimeout`, ~10s).
+  under its own short, dedicated deadline (a couple of seconds — a
+  legitimate client sends its first byte essentially immediately after
+  connecting, so this must be much shorter than, and not double-count
+  against, `ReadHeaderTimeout`, which only starts once the connection
+  actually reaches `http.Server`).
 - Classified non-TLS connections are pushed onto a channel that the
   wrapper's exported `Accept()` reads from, so `http.Server` sees them
-  unmodified (peeked byte replayed via a small buffering `net.Conn` wrapper).
+  unmodified (peeked byte replayed via a small buffering `net.Conn`
+  wrapper). The send races against `ctx.Done()`: if nothing is calling our
+  `Accept()` anymore (e.g. mid/post-shutdown), the connection is closed
+  instead of leaking the goroutine and the connection forever on a blocked
+  channel send.
 - Classified TLS connections are handled to completion in that same
   goroutine and never reach the channel.
 - `Close()` closes the real listener, unblocking the background loop with an
@@ -96,7 +110,8 @@ connection already accepted and sitting in a per-connection goroutine:
 1. Every per-connection peek goroutine gets a watchdog
    (`select { case <-ctx.Done(): conn.Close(); case <-done: } `) so shutdown
    promptly closes a connection still waiting on its first byte, instead of
-   waiting out its individual peek deadline.
+   waiting out its individual peek deadline, and the same `ctx` guards the
+   classify→channel handoff described above.
 2. The transparent-TLS tunnel loop passes `ctx` into each request the same
    way `handleConnect` does (`req.WithContext(ctx)` before `RoundTrip`), so
    in-flight upstream calls are only canceled after the graceful drain, not
@@ -176,10 +191,11 @@ connection already accepted and sitting in a per-connection goroutine:
     `TransparentEnabled`; unchanged `502` when not; empty-`Host` origin-form
     ⇒ `400`.
   - `transparent.go`: plain HTTP bytes pass through unmodified; a real
-    `tls.Dial` handshake with SNI is intercepted and get the matching leaf
-    cert, and a request sent afterward reaches the upstream via the same
-    rule/injection path as CONNECT; a handshake with no SNI is rejected and
-    nothing is forwarded.
+    `tls.Dial` handshake with SNI is intercepted, gets the matching leaf
+    cert with `NextProtos` negotiated down to `http/1.1` even when the
+    client offers `h2`, and a request sent afterward reaches the upstream
+    via the same rule/injection path as CONNECT; a handshake with no SNI is
+    rejected and nothing is forwarded.
   - Concurrency: one connection with a delayed first byte must not stall a
     second, immediately-sending connection — proves the decoupled
     accept/classify design in §3 actually holds.
