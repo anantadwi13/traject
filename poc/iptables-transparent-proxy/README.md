@@ -54,6 +54,16 @@ either request; both landed on `traject:8080` instead, confirmed via
   detect a ClientHello vs. an HTTP request line, and reading the SNI,
   before running the same leaf-cert flow `connect.go` already has.
 
+## Re-validated after the fix (2026-08-30)
+
+Re-ran this POC against the `traject` built from
+`docs/superpowers/plans/2026-08-30-transparent-proxy-iptables.md`. Both
+cases that failed above now succeed: the HTTP request gets a `200` from
+`echoserver` (origin-form requests now forward correctly), and the HTTPS
+request completes a real TLS handshake and gets a `200` too (the SNI-based
+transparent-TLS path now terminates it). The `iptables` rules and the rest
+of the topology are unchanged from the original run.
+
 To inspect further:
 
 ```bash

@@ -11,12 +11,13 @@ services:
     build:
       context: ../..
     entrypoint: ["/usr/local/bin/echoserver"]
-    command: ["-http-addr=:8080", "-https-addr=:8443", "-tls-cert=/certs/leaf.crt", "-tls-key=/certs/leaf.key"]
+    command: ["-http-addr=:80", "-https-addr=:443", "-tls-cert=/certs/leaf.crt", "-tls-key=/certs/leaf.key"]
     depends_on:
       certgen:
         condition: service_completed_successfully
     volumes:
       - certs:/certs:ro
+    user: "0"
 
   # Unmodified traject: no transparent-proxy support yet. It only knows how
   # to handle CONNECT tunnels and proxy-form plain HTTP requests. This POC
