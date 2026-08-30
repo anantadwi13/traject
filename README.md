@@ -29,6 +29,10 @@ Flags (all optional):
 -upstream-ca-dir string               directory of extra PEM CA certs trusted for upstream connections
 -reload-interval-seconds int         how often rules.yaml is polled for changes (default 5)
 -audit-log string                    path to write per-request audit log lines to (default: stdout)
+-disable-transparent-proxy           disable support for traffic transparently redirected to this
+                                      listener (e.g. via iptables, no CONNECT, no client-side proxy
+                                      config); enabled by default — set this to revert to serving
+                                      only explicit CONNECT/absolute-URI proxy clients
 ```
 
 Or, to build `traject` plus the e2e-test-support binaries

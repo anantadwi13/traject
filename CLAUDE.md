@@ -61,7 +61,14 @@ Five independently-testable components, one package each:
   `io.Reader`/`io.Writer` (streamed, never buffered). `tunnels.go` tracks
   hijacked CONNECT tunnels in a registry so shutdown can force-close them
   (they're invisible to `http.Server.Shutdown`). `logging.go` emits the
-  structured per-request JSON log line.
+  structured per-request JSON log line. `transparent.go` adds
+  `detectingListener`, wrapping the raw listener to peek each new
+  connection's first byte and split off raw TLS with no preceding CONNECT
+  (`peekConn` replays the peeked byte); those are TLS-terminated and
+  served directly by `serveTransparentTLS` (leaf cert and rule/dial
+  hostname come from the client's SNI, since there's no CONNECT target),
+  while everything else passes through unchanged to `http.Server` as
+  before.
 - **`cmd/traject`** — `main.go` parses CLI flags (listen address, CA
   paths, upstream CA dir, reload interval) plus `TRAJECT_DATA_DIR`/signals,
   and calls `run.go`'s `Run(ctx, dataDir, logger, opts, ready)`, which
