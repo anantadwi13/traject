@@ -93,12 +93,31 @@ func NewTransparentListener(inner net.Listener, h *Handler, ctx context.Context)
 // arrive; classifying each one (which may block on a client's first byte)
 // happens in its own goroutine so one slow connection can never stall
 // accepting the next one.
+//
+// A closed-listener error is permanent and ends the loop. Any other error
+// (notably a Temporary net.Error like fd-exhaustion — a realistic
+// condition here, since every connection now holds a goroutine and fd for
+// up to peekDeadline before ever reaching http.Server) is forwarded to
+// whoever calls Accept next and then retried, exactly mirroring how
+// http.Server.Serve itself retries its own Accept with backoff on such
+// errors. Returning unconditionally here instead would leave nothing ever
+// sending on out again, so a later Accept call (e.g. http.Server's own
+// backoff retry) would block forever — silently and permanently wedging
+// the listener under exactly the transient condition it used to recover
+// from before this feature existed.
 func (l *detectingListener) acceptLoop() {
 	for {
 		conn, err := l.inner.Accept()
 		if err != nil {
-			l.out <- acceptResult{err: err}
-			return
+			select {
+			case l.out <- acceptResult{err: err}:
+			case <-l.ctx.Done():
+				return
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
 		}
 		go l.classify(conn)
 	}
@@ -108,6 +127,21 @@ func (l *detectingListener) acceptLoop() {
 // (non-TLS) or takes over serving it entirely (TLS). It never blocks the
 // accept loop above.
 func (l *detectingListener) classify(conn net.Conn) {
+	// Unlike handleConnect (whose hijack, handshake, and serveTunnel loop
+	// all run inside ServeHTTP's own recover), nothing upstream of
+	// classify ever goes through ServeHTTP: acceptLoop spawns it directly.
+	// Without this recover, a panic anywhere below — including inside
+	// serveTransparentTLS's handshake and tunnel loop — would crash the
+	// whole process, taking down every other client's in-flight
+	// connection with it. conn.Close() is safe to call again even if the
+	// normal path already closed it.
+	defer func() {
+		if rec := recover(); rec != nil {
+			l.h.Logger.Error("panic classifying connection", "remote_addr", conn.RemoteAddr(), "panic", rec)
+			conn.Close()
+		}
+	}()
+
 	done := make(chan struct{})
 	defer close(done)
 	go func() {

@@ -6,10 +6,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -222,6 +224,95 @@ func TestDetectingListener_CloseUnblocksAccept(t *testing.T) {
 	}
 }
 
+// transientErrOnceListener wraps a real net.Listener and makes its very
+// first Accept call fail with a non-ErrClosed error (standing in for a
+// transient condition like fd-exhaustion), then delegates every
+// subsequent call to the real listener unchanged. Only ever driven by
+// acceptLoop's single goroutine, so the plain bool needs no locking.
+type transientErrOnceListener struct {
+	net.Listener
+	injected bool
+}
+
+func (l *transientErrOnceListener) Accept() (net.Conn, error) {
+	if !l.injected {
+		l.injected = true
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: errors.New("injected transient error")}
+	}
+	return l.Listener.Accept()
+}
+
+func TestDetectingListener_AcceptRetriesAfterTransientError(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { inner.Close() })
+	fake := &transientErrOnceListener{Listener: inner}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	l := NewTransparentListener(fake, &Handler{Logger: discardLogger()}, ctx)
+
+	// The first Accept must surface the injected transient error to the
+	// caller (mirroring http.Server.Serve, which logs it and retries) —
+	// not silently swallow it and not treat it as terminal.
+	if _, err := l.Accept(); err == nil {
+		t.Fatal("Accept: want the injected transient error surfaced, got nil")
+	} else if errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Accept: got net.ErrClosed, want the injected transient error: %v", err)
+	}
+
+	// The accept loop must keep going after that error — exactly the
+	// behavior that would regress if acceptLoop returned unconditionally
+	// on any error: a real connection dialed afterward must still be
+	// accepted, not have this second Accept block forever.
+	accepted := make(chan net.Conn, 1)
+	acceptErr := make(chan error, 1)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			acceptErr <- err
+			return
+		}
+		accepted <- conn
+	}()
+
+	client, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	want := []byte("GET / HTTP/1.1\r\n\r\n")
+	if _, err := client.Write(want); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	var serverConn net.Conn
+	select {
+	case serverConn = <-accepted:
+	case err := <-acceptErr:
+		t.Fatalf("Accept after transient error: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("acceptLoop did not resume accepting after a transient error — it wedged")
+	}
+	t.Cleanup(func() { serverConn.Close() })
+
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(serverConn, got); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	// The listener must still shut down cleanly afterward.
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 // transparentTestHost is a synthetic hostname (never resolved via DNS —
 // see the Handler.Transport.DialContext override below) used as the SNI
 // value in TestTransparentTLS_InterceptsAndForwardsWithRuleInjection. A
@@ -364,10 +455,92 @@ func TestTransparentTLS_NoSNIIsRejected(t *testing.T) {
 	}
 	t.Cleanup(func() { rawConn.Close() })
 
+	// InsecureSkipVerify (rather than a RootCAs/ServerName pair) is what
+	// lets crypto/tls build and send a real ClientHello with no SNI
+	// extension: with ServerName unset and InsecureSkipVerify unset, the
+	// client refuses locally in makeClientHello before writing a single
+	// byte to the wire, which would make this test vacuous — it'd pass
+	// even if serveTransparentTLS's no-SNI rejection were completely
+	// broken. Skipping verification is safe here because the test only
+	// cares that the handshake fails; there's no server response to trust.
+	tlsConn := tls.Client(rawConn, &tls.Config{InsecureSkipVerify: true}) // no ServerName set
+	err = tlsConn.Handshake()
+	if err == nil {
+		t.Fatal("handshake succeeded, want it rejected for missing SNI")
+	}
+	// Guard against this test silently degrading into "the peek deadline
+	// just closed the connection" (which would also make Handshake fail,
+	// but for the wrong reason, and wouldn't actually exercise
+	// GetConfigForClient's rejection at all): the failure must be a
+	// genuine protocol-level rejection, not a timeout.
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("handshake failed with a deadline-exceeded error (%v), want a protocol-level rejection from GetConfigForClient", err)
+	}
+}
+
+// TestTransparentTLS_PanicInHandlingDoesNotCrashProcess exercises a real
+// (not artificially injected) panic path: a nil *rules.Engine, which
+// panics on Lookup exactly like a misconfigured Handler would. It's
+// reached only once TLS termination and the tunnel loop are already
+// underway — precisely the call chain (classify -> serveTransparentTLS ->
+// serveTunnel -> serveTunnelRequest) that has no recover anywhere else,
+// unlike the CONNECT path which is covered by ServeHTTP's. If classify's
+// recover (transparent.go) is removed, this test crashes the whole test
+// binary instead of failing cleanly.
+func TestTransparentTLS_PanicInHandlingDoesNotCrashProcess(t *testing.T) {
+	testCA, err := ca.Generate()
+	if err != nil {
+		t.Fatalf("ca.Generate: %v", err)
+	}
+	h := &Handler{
+		Rules:   nil, // deliberately misconfigured: (*rules.Engine)(nil).Lookup panics
+		Leafs:   ca.NewLeafManager(testCA),
+		Tunnels: NewTunnelRegistry(),
+		Logger:  discardLogger(),
+	}
+
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	l := NewTransparentListener(inner, h, ctx)
+	t.Cleanup(func() { l.Close() })
+
+	rawConn, err := net.Dial("tcp", inner.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { rawConn.Close() })
+
 	clientPool := x509.NewCertPool()
 	clientPool.AddCert(testCA.Cert)
-	tlsConn := tls.Client(rawConn, &tls.Config{RootCAs: clientPool}) // no ServerName set
-	if err := tlsConn.Handshake(); err == nil {
-		t.Fatal("handshake succeeded, want it rejected for missing SNI")
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		RootCAs:    clientPool,
+		ServerName: transparentTestHost,
+	})
+	t.Cleanup(func() { tlsConn.Close() })
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	req.Host = transparentTestHost
+	if err := req.Write(tlsConn); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+
+	// The panic happens server-side while handling this request, with no
+	// response ever written. The client should observe the connection
+	// close (not hang, not a clean response) — proof the panic was
+	// recovered and the conn cleaned up, rather than the test process
+	// simply crashing (which this test can't directly assert, but a crash
+	// would abort the whole `go test` run rather than report a failure
+	// here).
+	tlsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 1)
+	if _, err := tlsConn.Read(buf); err == nil {
+		t.Fatal("read succeeded, want the connection closed after the server-side panic")
 	}
 }
