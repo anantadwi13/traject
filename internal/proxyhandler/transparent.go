@@ -182,13 +182,13 @@ func (h *Handler) serveTransparentTLS(ctx context.Context, conn net.Conn) {
 	})
 	defer tlsConn.Close()
 
+	h.Tunnels.Add(tlsConn)
+	defer h.Tunnels.Remove(tlsConn)
+
 	if err := tlsConn.Handshake(); err != nil {
 		LogError(h.Logger, hostname, "client_tls_handshake", err)
 		return
 	}
-
-	h.Tunnels.Add(tlsConn)
-	defer h.Tunnels.Remove(tlsConn)
 
 	h.serveTunnel(ctx, tlsConn, hostname, ensurePort(hostname, "443"), true)
 }
