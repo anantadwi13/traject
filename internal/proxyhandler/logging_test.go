@@ -61,3 +61,18 @@ func TestLogRequest_NoMatchedRuleLogsDash(t *testing.T) {
 		t.Errorf("matched_rule = %v, want \"-\"", entry["matched_rule"])
 	}
 }
+
+func TestLogRequest_EmitsTransparentField(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+	LogRequest(logger, RequestLog{Method: "GET", Scheme: "https", Host: "api.example.com", Transparent: true})
+
+	var entry map[string]interface{}
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatalf("unmarshal log line: %v", err)
+	}
+	if entry["transparent"] != true {
+		t.Errorf("transparent = %v, want true", entry["transparent"])
+	}
+}

@@ -14,6 +14,12 @@ type RequestLog struct {
 	RemoteAddr    string
 	RequestBytes  int64
 	ResponseBytes int64
+	// Transparent is true when the request arrived via a connection
+	// transparently redirected to this listener (e.g. via iptables, no
+	// CONNECT, no client-side proxy config) rather than an explicit
+	// CONNECT/absolute-URI proxy request. Lets an audit-log reviewer tell
+	// the two trust paths apart after the fact.
+	Transparent bool
 }
 
 // LogRequest emits a structured per-request log line.
@@ -33,6 +39,7 @@ func LogRequest(logger *slog.Logger, rl RequestLog) {
 		"remote_addr", rl.RemoteAddr,
 		"request_bytes", rl.RequestBytes,
 		"response_bytes", rl.ResponseBytes,
+		"transparent", rl.Transparent,
 	)
 }
 
