@@ -2,7 +2,10 @@ package proxyhandler
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"net"
+	"time"
 )
 
 // peekConn is a net.Conn that has already had a few bytes read off the
@@ -22,3 +25,127 @@ func (c *peekConn) Read(p []byte) (int, error) {
 	}
 	return c.Conn.Read(p)
 }
+
+// peekDeadline bounds how long a newly accepted connection has to send its
+// first byte before it's classified. Deliberately short and independent of
+// http.Server's ReadHeaderTimeout: a legitimate client sends its first byte
+// immediately after connecting, and this deadline elapses before
+// ReadHeaderTimeout even starts counting (that only begins once http.Server
+// itself starts reading a passed-through connection) — reusing the same
+// budget would double the slowloris window this proxy is otherwise
+// protected against.
+const peekDeadline = 2 * time.Second
+
+// tlsHandshakeRecordType is the first byte of every TLS record, including a
+// ClientHello. No standard HTTP method (all uppercase ASCII letters) can
+// collide with it, so a single-byte peek reliably tells a raw TLS
+// connection (no preceding CONNECT) apart from anything http.Server can
+// parse as a request line.
+const tlsHandshakeRecordType = 0x16
+
+// detectingListener wraps a net.Listener, splitting incoming connections
+// into two kinds without a separate port: raw TLS connections with no
+// preceding CONNECT (transparently redirected HTTPS) are handled to
+// completion right here; everything else is handed to Accept's caller
+// unchanged. See docs/superpowers/specs/2026-08-30-transparent-proxy-iptables-design.md §3.
+type detectingListener struct {
+	inner net.Listener
+	h     *Handler
+	ctx   context.Context
+
+	// out is deliberately never closed: a classify goroutine might still
+	// be trying to send on it around the same time the accept loop below
+	// sends its own terminal error (e.g. during shutdown, before ctx is
+	// canceled — see run.go's shutdown-ordering comment), and closing a
+	// channel two goroutines can send on risks a "send on closed channel"
+	// panic. Each classify goroutine already races its send against
+	// ctx.Done() instead, which is what actually bounds how long a
+	// connection can wait once nothing is reading from out anymore.
+	out chan acceptResult
+}
+
+type acceptResult struct {
+	conn net.Conn
+	err  error
+}
+
+// NewTransparentListener wraps inner so that raw TLS connections
+// transparently redirected to this listener (via iptables, with no
+// CONNECT) are TLS-terminated and served directly, while every other
+// connection (CONNECT, absolute-URI, and origin-form requests) passes
+// through unchanged for http.Server to handle as it already does today.
+// ctx should be the same context passed as the http.Server's BaseContext,
+// so shutdown ordering matches the existing CONNECT-tunnel behavior.
+func NewTransparentListener(inner net.Listener, h *Handler, ctx context.Context) net.Listener {
+	l := &detectingListener{
+		inner: inner,
+		h:     h,
+		ctx:   ctx,
+		out:   make(chan acceptResult),
+	}
+	go l.acceptLoop()
+	return l
+}
+
+// acceptLoop calls the real listener's Accept as fast as connections
+// arrive; classifying each one (which may block on a client's first byte)
+// happens in its own goroutine so one slow connection can never stall
+// accepting the next one.
+func (l *detectingListener) acceptLoop() {
+	for {
+		conn, err := l.inner.Accept()
+		if err != nil {
+			l.out <- acceptResult{err: err}
+			return
+		}
+		go l.classify(conn)
+	}
+}
+
+// classify peeks the first byte of conn and either hands it off unchanged
+// (non-TLS) or takes over serving it entirely (TLS). It never blocks the
+// accept loop above.
+func (l *detectingListener) classify(conn net.Conn) {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-l.ctx.Done():
+			conn.Close()
+		case <-done:
+		}
+	}()
+
+	conn.SetReadDeadline(time.Now().Add(peekDeadline))
+	var b [1]byte
+	if _, err := io.ReadFull(conn, b[:]); err != nil {
+		conn.Close()
+		return
+	}
+	conn.SetReadDeadline(time.Time{})
+
+	pc := &peekConn{Conn: conn, peeked: bytes.NewReader(b[:])}
+
+	if b[0] == tlsHandshakeRecordType {
+		// Not yet TLS-terminated — the next task replaces this branch
+		// with SNI-based interception. For now, a raw TLS connection is
+		// simply closed (the same outcome as before this feature
+		// existed: no code path could make sense of it).
+		pc.Close()
+		return
+	}
+
+	select {
+	case l.out <- acceptResult{conn: pc}:
+	case <-l.ctx.Done():
+		pc.Close()
+	}
+}
+
+func (l *detectingListener) Accept() (net.Conn, error) {
+	r := <-l.out
+	return r.conn, r.err
+}
+
+func (l *detectingListener) Close() error   { return l.inner.Close() }
+func (l *detectingListener) Addr() net.Addr { return l.inner.Addr() }
