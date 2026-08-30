@@ -3,6 +3,8 @@ package proxyhandler
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"time"
@@ -127,11 +129,7 @@ func (l *detectingListener) classify(conn net.Conn) {
 	pc := &peekConn{Conn: conn, peeked: bytes.NewReader(b[:])}
 
 	if b[0] == tlsHandshakeRecordType {
-		// Not yet TLS-terminated — the next task replaces this branch
-		// with SNI-based interception. For now, a raw TLS connection is
-		// simply closed (the same outcome as before this feature
-		// existed: no code path could make sense of it).
-		pc.Close()
+		l.h.serveTransparentTLS(l.ctx, pc)
 		return
 	}
 
@@ -149,3 +147,48 @@ func (l *detectingListener) Accept() (net.Conn, error) {
 
 func (l *detectingListener) Close() error   { return l.inner.Close() }
 func (l *detectingListener) Addr() net.Addr { return l.inner.Addr() }
+
+// serveTransparentTLS terminates TLS on a connection that arrived with no
+// preceding CONNECT (transparently redirected via iptables, not an
+// explicit proxy client). The client's SNI is the only signal available
+// for which hostname to present a leaf certificate for and, later, which
+// hostname to rule-match and dial upstream — there is no CONNECT target to
+// fall back on, and no SO_ORIGINAL_DST support (see the spec's §6). A
+// ClientHello with no SNI is rejected outright: there is nothing to match
+// or dial.
+func (h *Handler) serveTransparentTLS(ctx context.Context, conn net.Conn) {
+	var hostname string
+	tlsConn := tls.Server(conn, &tls.Config{
+		GetConfigForClient: func(hi *tls.ClientHelloInfo) (*tls.Config, error) {
+			if hi.ServerName == "" {
+				return nil, errors.New("no SNI presented")
+			}
+			hostname = hostOnly(hi.ServerName)
+			leaf, err := h.Leafs.GetCertificate(hostname)
+			if err != nil {
+				return nil, err
+			}
+			// Pinned to http/1.1 for the same reason handleConnect pins
+			// it: the tunnel loop below only ever speaks HTTP/1.1 framing
+			// (serveTunnelRequest writes upstream responses back with
+			// resp.Write), and a real transparently-redirected client is
+			// far more likely to offer ALPN h2 than an explicit CONNECT
+			// client is.
+			return &tls.Config{
+				Certificates: []tls.Certificate{*leaf},
+				NextProtos:   []string{"http/1.1"},
+			}, nil
+		},
+	})
+	defer tlsConn.Close()
+
+	if err := tlsConn.Handshake(); err != nil {
+		LogError(h.Logger, hostname, "client_tls_handshake", err)
+		return
+	}
+
+	h.Tunnels.Add(tlsConn)
+	defer h.Tunnels.Remove(tlsConn)
+
+	h.serveTunnel(ctx, tlsConn, hostname, ensurePort(hostname, "443"), true)
+}
