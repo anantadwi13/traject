@@ -37,6 +37,13 @@ type Options struct {
 	// they go to the general logger passed into Run, same as everything
 	// else.
 	AuditLogFile string
+	// DisableTransparentProxy turns off support for traffic transparently
+	// redirected to this listener (e.g. via iptables, with no CONNECT and
+	// no client-side proxy configuration). Enabled by default; set this to
+	// revert to only serving explicit proxy clients (CONNECT and
+	// absolute-URI requests), exactly as traject behaved before this
+	// option existed.
+	DisableTransparentProxy bool
 }
 
 // Run wires up and runs the proxy until ctx is canceled, then performs a
@@ -146,8 +153,16 @@ func Run(ctx context.Context, dataDir string, logger *slog.Logger, opts Options,
 	// serverCtx is canceled only after the drain (see below), which is
 	// what interrupts work inside hijacked CONNECT tunnels; those are not
 	// part of the graceful drain and are force-closed via Tunnels.CloseAll.
+	// The transparent listener wrapper below needs the same context for
+	// the same reason (see its own shutdown-ordering comment in
+	// transparent.go).
 	serverCtx, cancelServer := context.WithCancel(context.Background())
 	defer cancelServer()
+
+	if !opts.DisableTransparentProxy {
+		handler.TransparentEnabled = true
+		listener = proxyhandler.NewTransparentListener(listener, handler, serverCtx)
+	}
 
 	server := &http.Server{
 		Handler:     handler,

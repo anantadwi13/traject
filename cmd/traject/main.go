@@ -17,6 +17,7 @@ func main() {
 	upstreamCADir := flag.String("upstream-ca-dir", "", "directory of extra PEM CA certs trusted for upstream connections")
 	reloadIntervalSeconds := flag.Int("reload-interval-seconds", DefaultReloadIntervalSeconds, "how often rules.yaml is polled for changes")
 	auditLog := flag.String("audit-log", "", "path to write per-request audit log lines to (default: stdout)")
+	disableTransparentProxy := flag.Bool("disable-transparent-proxy", false, "disable support for traffic transparently redirected to this listener (e.g. via iptables); enabled by default")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -35,12 +36,13 @@ func main() {
 	}
 
 	opts := Options{
-		ListenAddr:            *listenAddr,
-		CACertFile:            *caCertFile,
-		CAKeyFile:             *caKeyFile,
-		UpstreamCADir:         *upstreamCADir,
-		ReloadIntervalSeconds: *reloadIntervalSeconds,
-		AuditLogFile:          *auditLog,
+		ListenAddr:              *listenAddr,
+		CACertFile:              *caCertFile,
+		CAKeyFile:               *caKeyFile,
+		UpstreamCADir:           *upstreamCADir,
+		ReloadIntervalSeconds:   *reloadIntervalSeconds,
+		AuditLogFile:            *auditLog,
+		DisableTransparentProxy: *disableTransparentProxy,
 	}
 
 	if err := Run(ctx, dataDir, logger, opts, nil); err != nil {

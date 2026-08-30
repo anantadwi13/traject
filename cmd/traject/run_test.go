@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -21,6 +22,18 @@ import (
 
 	"github.com/anantadwi13/traject/internal/ca"
 )
+
+// transparentTestHost is a synthetic hostname used (instead of an upstream
+// httptest server's real IP-literal address) for the client's TLS
+// ServerName in transparent-proxy tests below. Go's crypto/tls client never
+// sends the SNI extension when ServerName is an IP literal (RFC 6066 §3),
+// which httptest.NewTLSServer's loopback address always is — so a
+// hostname-based ServerName is required for the transparent-TLS path (which
+// depends entirely on SNI, having no CONNECT target to fall back on) to see
+// SNI at all. transparent.example is IANA-reserved (RFC 2606) and
+// guaranteed not to resolve, which TestRun_TransparentTLSInterceptedByDefault
+// relies on to get a fast, deterministic 502 from the proxy's upstream dial.
+const transparentTestHost = "transparent.example"
 
 // syncBuffer is a concurrency-safe bytes.Buffer, needed because the general
 // logger passed into Run may still be written to by the rules-reload
@@ -365,6 +378,209 @@ func TestRun_AuditLogFileOpenFailureReturnsError(t *testing.T) {
 	err := Run(context.Background(), dataDir, logger, Options{ListenAddr: "127.0.0.1:0", AuditLogFile: badPath}, nil)
 	if err == nil {
 		t.Fatal("expected Run to return an error for an unopenable audit log path")
+	}
+}
+
+// TestRun_TransparentTLSInterceptedByDefault proves this task's own
+// responsibility: with DisableTransparentProxy left false (the default),
+// Run wraps the listener with proxyhandler.NewTransparentListener, so a
+// raw TLS connection with no preceding CONNECT is intercepted rather than
+// handed to http.Server (which would fail the handshake differently — a
+// plain TCP RST/EOF instead of a completed TLS handshake).
+//
+// This is adapted from the plan's original version, which derived the
+// client's ServerName from a real httptest.NewTLSServer's address — an IP
+// literal, which crypto/tls never sends as SNI, so the transparent-TLS
+// path (SNI-only, no CONNECT target) could never see it. See
+// transparentTestHost's doc comment above for why a synthetic hostname is
+// used instead, and the comment below for why the upstream round-trip is
+// asserted to fail with 502 rather than succeed: this test proves
+// interception, leaf-cert issuance, and ALPN negotiation, which is
+// everything Task 7 (wiring, not upstream reachability) is responsible
+// for.
+func TestRun_TransparentTLSInterceptedByDefault(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "rules.yaml"), []byte("rules: []"), 0o644); err != nil {
+		t.Fatalf("write rules.yaml: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	ready := make(chan string, 1)
+	opts := Options{ListenAddr: "127.0.0.1:0"}
+	go func() { _ = Run(ctx, dataDir, logger, opts, ready) }()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not become ready in time")
+	}
+
+	rootCA, err := ca.Load(filepath.Join(dataDir, "ca.crt"), filepath.Join(dataDir, "ca.key"))
+	if err != nil {
+		t.Fatalf("load generated CA: %v", err)
+	}
+	clientPool := x509.NewCertPool()
+	clientPool.AddCert(rootCA.Cert)
+
+	rawConn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { rawConn.Close() })
+
+	// NextProtos mimics a real transparently-redirected client, which is
+	// far more likely to offer ALPN h2 than an explicit CONNECT client is
+	// (see serveTransparentTLS's own comment on this). The proxy pins to
+	// http/1.1 regardless, which the assertion below confirms.
+	tlsConn := tls.Client(rawConn, &tls.Config{RootCAs: clientPool, ServerName: transparentTestHost, NextProtos: []string{"h2", "http/1.1"}})
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	if got := tlsConn.ConnectionState().NegotiatedProtocol; got != "http/1.1" {
+		t.Errorf("negotiated protocol = %q, want %q", got, "http/1.1")
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	req.Host = transparentTestHost
+	if err := req.Write(tlsConn); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	resp.Body.Close()
+
+	// transparent.example resolves nowhere, so the proxy's upstream dial
+	// at "transparent.example:443" fails and the tunnel responds 502 —
+	// this is expected and does not weaken the test: what it proves is
+	// that a full HTTP request/response cycle completed over the
+	// TLS-terminated tunnel at all, which requires the transparent
+	// listener to have intercepted the connection, issued a leaf cert,
+	// and negotiated ALPN, in addition to the handshake assertion above.
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want %d (upstream unreachable by design, see comment above)", resp.StatusCode, http.StatusBadGateway)
+	}
+}
+
+func TestRun_TransparentOriginFormHTTPSucceedsByDefault(t *testing.T) {
+	var receivedHost string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHost = r.Host
+		w.Write([]byte("ok"))
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamAddr := upstream.Listener.Addr().String()
+
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "rules.yaml"), []byte("rules: []"), 0o644); err != nil {
+		t.Fatalf("write rules.yaml: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	ready := make(chan string, 1)
+	go func() { _ = Run(ctx, dataDir, logger, Options{ListenAddr: "127.0.0.1:0"}, ready) }()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not become ready in time")
+	}
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: " + upstreamAddr + "\r\nConnection: close\r\n\r\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Errorf("response = %d %q, want 200 %q", resp.StatusCode, body, "ok")
+	}
+	if receivedHost != upstreamAddr {
+		t.Errorf("upstream received Host = %q, want %q", receivedHost, upstreamAddr)
+	}
+}
+
+func TestRun_DisableTransparentProxyOptionRejectsRedirectedTraffic(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamHost, _, err := net.SplitHostPort(upstream.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split host port: %v", err)
+	}
+
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "rules.yaml"), []byte("rules: []"), 0o644); err != nil {
+		t.Fatalf("write rules.yaml: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	ready := make(chan string, 1)
+	opts := Options{ListenAddr: "127.0.0.1:0", DisableTransparentProxy: true}
+	go func() { _ = Run(ctx, dataDir, logger, opts, ready) }()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not become ready in time")
+	}
+
+	rootCA, err := ca.Load(filepath.Join(dataDir, "ca.crt"), filepath.Join(dataDir, "ca.key"))
+	if err != nil {
+		t.Fatalf("load generated CA: %v", err)
+	}
+	clientPool := x509.NewCertPool()
+	clientPool.AddCert(rootCA.Cert)
+
+	rawConn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { rawConn.Close() })
+	tlsConn := tls.Client(rawConn, &tls.Config{RootCAs: clientPool, ServerName: upstreamHost})
+	if err := tlsConn.Handshake(); err == nil {
+		t.Error("handshake succeeded with -disable-transparent-proxy set, want it rejected (no code path terminates raw TLS without CONNECT)")
+	}
+
+	// Origin-form plain HTTP must also be unaffected by this option: still
+	// fails exactly as it did before this feature existed.
+	plainConn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { plainConn.Close() })
+	if _, err := plainConn.Write([]byte("GET / HTTP/1.1\r\nHost: " + upstreamHost + "\r\nConnection: close\r\n\r\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(plainConn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadGateway)
 	}
 }
 
