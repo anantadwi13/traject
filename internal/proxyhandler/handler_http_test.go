@@ -436,3 +436,64 @@ func TestHandlePlainHTTP_InjectsResponseHeaders(t *testing.T) {
 		t.Errorf("X-Served-By = %q, want %q", got, "traject")
 	}
 }
+
+func TestHandlePlainHTTP_OriginFormRequestForwardsWhenTransparentEnabled(t *testing.T) {
+	var receivedHost string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHost = r.Host
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ok"))
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamAddr := upstream.Listener.Addr().String()
+
+	engine := newTestEngine(t, &config.RawRules{})
+	h := &Handler{Rules: engine, Transport: &http.Transport{}, Logger: discardLogger(), TransparentEnabled: true}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+
+	// Origin-form request line ("GET /path HTTP/1.1" + Host header, no
+	// CONNECT, no absolute-URI) is what a transparently redirected client
+	// sends — it doesn't know it's talking to a proxy.
+	resp := rawProxyRequest(t, proxySrv.Listener.Addr().String(), "/", upstreamAddr)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "ok" {
+		t.Errorf("body = %q, want %q", body, "ok")
+	}
+	if receivedHost != upstreamAddr {
+		t.Errorf("upstream received Host = %q, want %q", receivedHost, upstreamAddr)
+	}
+}
+
+func TestHandlePlainHTTP_OriginFormRequestFailsWhenTransparentDisabled(t *testing.T) {
+	engine := newTestEngine(t, &config.RawRules{})
+	h := &Handler{Rules: engine, Transport: &http.Transport{}, Logger: discardLogger()} // TransparentEnabled defaults false
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+
+	resp := rawProxyRequest(t, proxySrv.Listener.Addr().String(), "/", "example.com")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want %d (today's unchanged behavior)", resp.StatusCode, http.StatusBadGateway)
+	}
+}
+
+func TestHandlePlainHTTP_OriginFormWithEmptyHostReturns400(t *testing.T) {
+	h := &Handler{Rules: newTestEngine(t, &config.RawRules{}), Transport: &http.Transport{}, Logger: discardLogger(), TransparentEnabled: true}
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Host = ""
+	rec := httptest.NewRecorder()
+
+	h.handlePlainHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+}

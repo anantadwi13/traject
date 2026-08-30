@@ -22,6 +22,15 @@ type Handler struct {
 	// log destination separate from general application logging.
 	Logger *slog.Logger
 
+	// TransparentEnabled turns on support for traffic transparently
+	// redirected to this listener (e.g. via iptables, no CONNECT, no
+	// client-side proxy config): handlePlainHTTP falls back to r.Host for
+	// origin-form requests, and (via the transparent listener wrapper —
+	// see transparent.go) raw TLS connections with no CONNECT are
+	// terminated using the client's SNI. False by default so existing
+	// explicit-proxy-only deployments see no behavior change.
+	TransparentEnabled bool
+
 	// Bounds on draining a rejected request's body inside a CONNECT
 	// tunnel; zero means the package defaults (see connect.go). Kept
 	// unexported: they exist so tests can exercise the oversized/stalled

@@ -19,11 +19,35 @@ func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	// honors r.URL.Scheme — so such a request really is forwarded over
 	// HTTPS and must be matched as https, or a client could bypass a
 	// `proto: https` rule just by writing the scheme into the request
-	// line. An empty scheme means a relative-form request line, i.e. the
-	// ordinary plain-HTTP proxy case.
+	// line. An empty scheme means a relative-form request line: either a
+	// transparently redirected client (which never sends CONNECT or an
+	// absolute-URI) or, when TransparentEnabled is false, the ordinary
+	// plain-HTTP proxy case.
 	proto := "http"
 	if s := strings.ToLower(r.URL.Scheme); s != "" {
 		proto = s
+	}
+
+	// transparent is true only for an origin-form request while
+	// TransparentEnabled is set — never for CONNECT (handled elsewhere)
+	// or an absolute-URI request (r.URL.Scheme is non-empty above).
+	transparent := false
+	if h.TransparentEnabled && r.URL.Scheme == "" {
+		if hostname == "" {
+			// No Host header at all: nothing to rule-match or dial.
+			LogRequest(h.Logger, RequestLog{
+				Method:      r.Method,
+				Scheme:      proto,
+				Path:        r.URL.Path,
+				Status:      http.StatusBadRequest,
+				LatencyMs:   time.Since(start).Milliseconds(),
+				RemoteAddr:  r.RemoteAddr,
+				Transparent: true,
+			})
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		transparent = true
 	}
 
 	decision := h.Rules.Lookup(proto, hostname, r.URL.Path, r.Method)
@@ -38,6 +62,7 @@ func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 			Status:      http.StatusForbidden,
 			LatencyMs:   time.Since(start).Milliseconds(),
 			RemoteAddr:  r.RemoteAddr,
+			Transparent: transparent,
 		})
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
@@ -48,6 +73,18 @@ func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
+	if transparent {
+		// Origin-form request: r.URL carries no scheme/host of its own
+		// (that's exactly what makes it origin-form), so RoundTrip below
+		// would otherwise reject it with "unsupported protocol scheme
+		// \"\"". This listener only ever receives plaintext HTTP on this
+		// code path — the TLS case is handled entirely by the
+		// transparent listener wrapper before http.Server ever sees it
+		// (see transparent.go) — so http is always the correct scheme
+		// here.
+		outReq.URL.Scheme = "http"
+		outReq.URL.Host = r.Host
+	}
 
 	reqCounter := &CountingReader{Reader: r.Body}
 	outReq.Body = io.NopCloser(reqCounter)
@@ -81,6 +118,7 @@ func (h *Handler) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 		RemoteAddr:    r.RemoteAddr,
 		RequestBytes:  reqCounter.N,
 		ResponseBytes: respCounter.N,
+		Transparent:   transparent,
 	})
 }
 
