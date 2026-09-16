@@ -1,5 +1,11 @@
 # traject
 
+> **⚠️ AI-generated code.** This project's code was written by an AI agent.
+> It has not received independent security review, and it does a
+> MITM-style TLS interception of your own traffic — mistakes here have
+> real security consequences. Review the code yourself before trusting it,
+> and use at your own risk; it may contain bugs or security issues.
+
 A Go forward proxy that injects or overwrites HTTP headers on outbound
 requests, based on rules keyed by destination domain. HTTPS traffic is
 intercepted (MITM) using a locally-managed CA, so header injection also
