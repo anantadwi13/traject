@@ -1,9 +1,6 @@
 package rules
 
-import (
-	"net/http"
-	"sync/atomic"
-)
+import "sync/atomic"
 
 // Engine holds the currently active RuleSet and allows it to be swapped
 // atomically (e.g. by the reload poller) without locking readers.
@@ -19,8 +16,8 @@ func NewEngine(initial *RuleSet) *Engine {
 }
 
 // Lookup delegates to the currently active RuleSet.
-func (e *Engine) Lookup(hostname string) (http.Header, string, bool) {
-	return e.current.Load().Lookup(hostname)
+func (e *Engine) Lookup(proto, hostname, path, method string) Decision {
+	return e.current.Load().Lookup(proto, hostname, path, method)
 }
 
 // Swap atomically replaces the active RuleSet.

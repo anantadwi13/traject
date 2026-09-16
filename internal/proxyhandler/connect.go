@@ -7,12 +7,24 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/anantadwi13/traject/internal/rules"
 )
 
 // tunnelIdleTimeout bounds how long an established CONNECT tunnel may
 // wait for a client request (the first one, or the next keep-alive one)
 // before the tunnel is torn down.
 const tunnelIdleTimeout = 90 * time.Second
+
+// Bounds for draining the body of a request that a rule has already
+// rejected: enough headroom for any legitimate request body, but small
+// enough that a client cannot make the proxy wait on one it has already
+// refused to forward. Handler's rejectDrainLimit/rejectDrainTimeout
+// fields override these when set.
+const (
+	defaultRejectDrainLimit   int64 = 1 << 20 // 1 MiB
+	defaultRejectDrainTimeout       = 5 * time.Second
+)
 
 func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Tied to http.Server.BaseContext, which is canceled once the graceful
@@ -108,10 +120,50 @@ func ensurePort(hostport, defaultPort string) string {
 func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hostname, upstreamAddr string) bool {
 	start := time.Now()
 
-	headers, pattern, matched := h.Rules.Lookup(hostname)
-	if matched {
-		InjectHeaders(req, headers)
+	decision := h.Rules.Lookup("https", hostname, req.URL.Path, req.Method)
+
+	if decision.Action == rules.ActionReject {
+		// Drain and close the request body before responding: the tunnel
+		// is a raw byte stream this loop parses one HTTP request at a
+		// time, so if the client sent a body and we don't consume it, the
+		// next iteration's http.ReadRequest would desync mid-body instead
+		// of reading the next request line.
+		//
+		// The drain is bounded in size and time. handleConnect clears the
+		// read deadline once a request's headers are in so legitimate
+		// uploads can stream, but this request has already been denied by
+		// policy: an unbounded drain would let a client announce a huge
+		// Content-Length, fall silent, and park this goroutine, its file
+		// descriptor and its tunnel-registry entry indefinitely.
+		limit, timeout := h.rejectDrainBounds()
+		clientConn.SetReadDeadline(time.Now().Add(timeout))
+		n, drainErr := io.CopyN(io.Discard, req.Body, limit+1)
+		req.Body.Close()
+		clientConn.SetReadDeadline(time.Time{})
+		// io.CopyN reports io.EOF exactly when the body ended before the
+		// limit — the only outcome that leaves the stream positioned at
+		// the next request boundary. An oversized body (nil error, limit+1
+		// bytes read) or a stalled one (deadline exceeded) does not.
+		drained := drainErr == io.EOF && n <= limit
+
+		LogRequest(h.Logger, RequestLog{
+			Method:      req.Method,
+			Scheme:      "https",
+			Host:        hostname,
+			Path:        req.URL.Path,
+			MatchedRule: decision.Pattern,
+			Status:      http.StatusForbidden,
+			LatencyMs:   time.Since(start).Milliseconds(),
+			RemoteAddr:  req.RemoteAddr,
+		})
+		writeErrorResponse(clientConn, http.StatusForbidden)
+		// A rejected request on its own does not end the tunnel, but an
+		// incomplete drain leaves the stream mid-body, so the tunnel can
+		// no longer be reused for a following request.
+		return !drained
 	}
+
+	InjectHeaders(req.Header, decision.RequestHeaders)
 	StripHopByHopHeaders(req.Header)
 
 	req.URL.Scheme = "https"
@@ -129,6 +181,7 @@ func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hos
 	}
 	defer resp.Body.Close()
 
+	InjectHeaders(resp.Header, decision.ResponseHeaders)
 	StripHopByHopHeaders(resp.Header)
 
 	respCounter := &CountingReader{Reader: resp.Body}
@@ -142,7 +195,8 @@ func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hos
 		Method:        req.Method,
 		Scheme:        "https",
 		Host:          hostname,
-		MatchedRule:   pattern,
+		Path:          req.URL.Path,
+		MatchedRule:   decision.Pattern,
 		Status:        resp.StatusCode,
 		LatencyMs:     time.Since(start).Milliseconds(),
 		RemoteAddr:    req.RemoteAddr,
@@ -151,6 +205,20 @@ func (h *Handler) serveTunnelRequest(clientConn net.Conn, req *http.Request, hos
 	})
 
 	return false
+}
+
+// rejectDrainBounds returns the size and time limits for draining a
+// rejected request's body, falling back to the package defaults when the
+// Handler leaves them unset.
+func (h *Handler) rejectDrainBounds() (int64, time.Duration) {
+	limit, timeout := defaultRejectDrainLimit, defaultRejectDrainTimeout
+	if h.rejectDrainLimit > 0 {
+		limit = h.rejectDrainLimit
+	}
+	if h.rejectDrainTimeout > 0 {
+		timeout = h.rejectDrainTimeout
+	}
+	return limit, timeout
 }
 
 // writeErrorResponse writes a minimal HTTP response with an empty body

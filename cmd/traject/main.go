@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -10,6 +11,14 @@ import (
 )
 
 func main() {
+	listenAddr := flag.String("listen-addr", DefaultListenAddr, "address the proxy listens on")
+	caCertFile := flag.String("ca-cert-file", "", "path to the CA certificate (default: {data_dir}/ca.crt)")
+	caKeyFile := flag.String("ca-key-file", "", "path to the CA private key (default: {data_dir}/ca.key)")
+	upstreamCADir := flag.String("upstream-ca-dir", "", "directory of extra PEM CA certs trusted for upstream connections")
+	reloadIntervalSeconds := flag.Int("reload-interval-seconds", DefaultReloadIntervalSeconds, "how often rules.yaml is polled for changes")
+	auditLog := flag.String("audit-log", "", "path to write per-request audit log lines to (default: stdout)")
+	flag.Parse()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -25,7 +34,16 @@ func main() {
 		dataDir = filepath.Join(home, ".traject")
 	}
 
-	if err := Run(ctx, dataDir, logger, "", nil); err != nil {
+	opts := Options{
+		ListenAddr:            *listenAddr,
+		CACertFile:            *caCertFile,
+		CAKeyFile:             *caKeyFile,
+		UpstreamCADir:         *upstreamCADir,
+		ReloadIntervalSeconds: *reloadIntervalSeconds,
+		AuditLogFile:          *auditLog,
+	}
+
+	if err := Run(ctx, dataDir, logger, opts, nil); err != nil {
 		logger.Error("traject exited with error", "error", err)
 		os.Exit(1)
 	}

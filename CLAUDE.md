@@ -16,7 +16,7 @@ make build      # builds ./traject, ./echoserver, ./gentestcert
 make test       # go test ./... -race
 make vet        # go vet ./...
 make fmt        # gofmt -l .  (lists unformatted files; does not rewrite)
-make e2e-up     # docker compose -f docker-compose.e2e.yml up --build --abort-on-container-exit --exit-code-from e2e-runner
+make e2e-up     # docker compose -f docker-compose.e2e.yml up --build --abort-on-container-exit --exit-code-from e2e-runner echoserver traject e2e-runner
 make e2e-down   # docker compose -f docker-compose.e2e.yml down -v
 make clean      # rm -f traject echoserver gentestcert
 ```
@@ -30,14 +30,19 @@ if unset; generates a CA there on first run).
 
 Five independently-testable components, one package each:
 
-- **`internal/config`** — parses `config.yaml` (once, at startup) and
-  `rules.yaml` (initial load; polling is done elsewhere). Pure types +
-  loading, no runtime behavior.
+- **`internal/config`** — parses `rules.yaml` (initial load; polling is
+  done elsewhere). Pure types + loading, no runtime behavior. Proxy-level
+  settings (listen address, CA paths, upstream trust, reload interval) are
+  CLI flags parsed in `cmd/traject/main.go`, not config here.
 - **`internal/rules`** — `RuleEngine` holds the compiled rule set behind
-  `atomic.Pointer[RuleSet]`: exact-match map + wildcard list sorted by
-  specificity. `Lookup(hostname)` never locks. `reload.go` polls
-  `rules.yaml`'s mtime on a ticker and atomically swaps in a newly compiled
-  set on change; a bad reload logs and keeps the previous set.
+  `atomic.Pointer[RuleSet]`: an ordered slice of compiled rules, each
+  matching on protocol/host/path/methods (any dimension may be omitted to
+  match everything). `Lookup(proto, hostname, path, method)` scans in file
+  order — the first full match wins — and never locks; a match yields an
+  allow/reject `Decision` with optional request/response header injection.
+  `reload.go` polls `rules.yaml`'s mtime on a ticker and atomically swaps
+  in a newly compiled set on change; a bad reload logs and keeps the
+  previous set.
 - **`internal/ca`** — CA Manager. `ca.go`: load-or-generate the root CA
   (RSA 2048, self-signed, ~10y). `leaf.go`: per-hostname ECDSA P-256 leaf
   cert signing, cached in-memory (`map[string]*tls.Certificate` +
@@ -50,22 +55,25 @@ Five independently-testable components, one package each:
   ["http/1.1"]`, loop reading requests off the tunnel, forward upstream to
   the CONNECT target's actual host:port) and everything else to `http.go`
   (plain HTTP: rewrite headers, forward via a shared `http.Transport`).
-  `headers.go` holds the shared inject/hop-by-hop-strip logic used by both
-  paths. `counting.go` wraps request/response bodies in byte-counting
+  `headers.go` holds the shared inject/hop-by-hop-strip logic, applied to
+  both request and response headers, used by both paths; a `reject`
+  decision short-circuits before the upstream round trip. `counting.go` wraps request/response bodies in byte-counting
   `io.Reader`/`io.Writer` (streamed, never buffered). `tunnels.go` tracks
   hijacked CONNECT tunnels in a registry so shutdown can force-close them
   (they're invisible to `http.Server.Shutdown`). `logging.go` emits the
   structured per-request JSON log line.
-- **`cmd/traject`** — `main.go` parses `TRAJECT_DATA_DIR`/signals and calls
-  `run.go`'s `Run(ctx, dataDir, logger, listenAddrOverride, ready)`, which
+- **`cmd/traject`** — `main.go` parses CLI flags (listen address, CA
+  paths, upstream CA dir, reload interval) plus `TRAJECT_DATA_DIR`/signals,
+  and calls `run.go`'s `Run(ctx, dataDir, logger, opts, ready)`, which
   wires all of the above together, starts the rules-reload goroutine, and
-  owns the two-phase shutdown (see below). The `listenAddrOverride`/`ready`
-  params exist so `run_test.go` can start a real instance on an ephemeral
-  port in-process.
+  owns the two-phase shutdown (see below). The `ready` param exists so
+  `run_test.go` can start a real instance on an ephemeral port in-process.
 
-**Data flow:** `Listener → Handler → RuleEngine.Lookup(hostname) → inject
-headers → strip hop-by-hop headers → http.Transport.RoundTrip → response
-copied back to client`. The HTTPS/CONNECT path adds a TLS-termination step
+**Data flow:** `Listener → Handler → RuleEngine.Lookup(proto, host, path,
+method) → allow: inject request headers → strip hop-by-hop headers →
+http.Transport.RoundTrip → inject response headers → strip hop-by-hop
+headers → response copied back to client` (reject: respond `403` without
+contacting upstream). The HTTPS/CONNECT path adds a TLS-termination step
 via the CA Manager before that same per-request logic runs, once per tunnel,
 looping to handle keep-alive.
 

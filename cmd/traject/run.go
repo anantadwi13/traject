@@ -18,31 +18,53 @@ import (
 	"github.com/anantadwi13/traject/internal/rules"
 )
 
+const (
+	DefaultListenAddr            = ":8080"
+	DefaultReloadIntervalSeconds = 5
+)
+
+// Options holds the flag-derived settings Run needs, everything that used
+// to live in config.yaml. Zero values fall back to the same defaults the
+// flags carry in production, so tests can leave most fields unset.
+type Options struct {
+	ListenAddr            string
+	CACertFile            string
+	CAKeyFile             string
+	UpstreamCADir         string
+	ReloadIntervalSeconds int
+	// AuditLogFile is the path per-request audit log lines (and the
+	// request-scoped errors alongside them) are written to. Empty means
+	// they go to the general logger passed into Run, same as everything
+	// else.
+	AuditLogFile string
+}
+
 // Run wires up and runs the proxy until ctx is canceled, then performs a
-// graceful shutdown. listenAddrOverride, if non-empty, overrides
-// config.yaml's listen_addr (used by tests to bind an ephemeral port).
-// If ready is non-nil, the actual bound address is sent to it once the
-// listener is up (used by tests; nil in production).
-func Run(ctx context.Context, dataDir string, logger *slog.Logger, listenAddrOverride string, ready chan<- string) error {
+// graceful shutdown. If ready is non-nil, the actual bound address is sent
+// to it once the listener is up (used by tests; nil in production).
+func Run(ctx context.Context, dataDir string, logger *slog.Logger, opts Options, ready chan<- string) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
 
-	cfg, err := config.LoadConfig(filepath.Join(dataDir, "config.yaml"))
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+	listenAddr := opts.ListenAddr
+	if listenAddr == "" {
+		listenAddr = DefaultListenAddr
 	}
 
-	listenAddr := cfg.ListenAddr
-	if listenAddrOverride != "" {
-		listenAddr = listenAddrOverride
+	reloadIntervalSeconds := opts.ReloadIntervalSeconds
+	// Any non-positive value falls back to the default: a negative or
+	// zero interval would reach time.NewTicker in the reload poller,
+	// which panics on a non-positive duration.
+	if reloadIntervalSeconds <= 0 {
+		reloadIntervalSeconds = DefaultReloadIntervalSeconds
 	}
 
-	certPath := cfg.CACertFile
+	certPath := opts.CACertFile
 	if certPath == "" {
 		certPath = filepath.Join(dataDir, "ca.crt")
 	}
-	keyPath := cfg.CAKeyFile
+	keyPath := opts.CAKeyFile
 	if keyPath == "" {
 		keyPath = filepath.Join(dataDir, "ca.key")
 	}
@@ -57,9 +79,19 @@ func Run(ctx context.Context, dataDir string, logger *slog.Logger, listenAddrOve
 		logger.Info("loaded existing CA", "cert_path", certPath)
 	}
 
-	upstreamPool, err := ca.LoadUpstreamPool(cfg.UpstreamCADir)
+	upstreamPool, err := ca.LoadUpstreamPool(opts.UpstreamCADir)
 	if err != nil {
 		return fmt.Errorf("load upstream CA pool: %w", err)
+	}
+
+	auditLogger := logger
+	if opts.AuditLogFile != "" {
+		auditLogFile, err := os.OpenFile(opts.AuditLogFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return fmt.Errorf("open audit log file: %w", err)
+		}
+		defer auditLogFile.Close()
+		auditLogger = slog.New(slog.NewJSONHandler(auditLogFile, nil))
 	}
 
 	rulesPath := filepath.Join(dataDir, "rules.yaml")
@@ -94,7 +126,7 @@ func Run(ctx context.Context, dataDir string, logger *slog.Logger, listenAddrOve
 		Transport: transport,
 		Leafs:     ca.NewLeafManager(rootCA),
 		Tunnels:   proxyhandler.NewTunnelRegistry(),
-		Logger:    logger,
+		Logger:    auditLogger,
 	}
 
 	listener, err := net.Listen("tcp", listenAddr)
@@ -129,7 +161,7 @@ func Run(ctx context.Context, dataDir string, logger *slog.Logger, listenAddrOve
 		IdleTimeout:       120 * time.Second,
 	}
 
-	go rules.WatchAndReload(ctx, engine, rulesPath, time.Duration(cfg.ReloadIntervalSeconds)*time.Second, logger)
+	go rules.WatchAndReload(ctx, engine, rulesPath, time.Duration(reloadIntervalSeconds)*time.Second, logger)
 
 	serveErr := make(chan error, 1)
 	go func() {

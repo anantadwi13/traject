@@ -6,13 +6,42 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type RawRule struct {
-	Match   string            `yaml:"match"`
-	Headers map[string]string `yaml:"headers"`
+// Matcher describes which requests a rule applies to. Every field is
+// optional; an omitted field matches any value for that dimension (e.g.
+// an omitted Host matches every host).
+type Matcher struct {
+	Proto             string   `yaml:"proto,omitempty"`
+	Host              string   `yaml:"host,omitempty"`
+	Path              string   `yaml:"path,omitempty"`
+	PathCaseSensitive bool     `yaml:"path_case_sensitive,omitempty"`
+	Methods           []string `yaml:"methods,omitempty"`
 }
 
+// InjectSpec holds the headers to set on one side (request or response)
+// of a matched, allowed request.
+type InjectSpec struct {
+	Headers map[string]string `yaml:"headers,omitempty"`
+}
+
+// InjectRule holds the optional request- and response-side header
+// injection for a matched, allowed request.
+type InjectRule struct {
+	Request  *InjectSpec `yaml:"request,omitempty"`
+	Response *InjectSpec `yaml:"response,omitempty"`
+}
+
+// RawRule is one entry in rules.yaml, as parsed (uncompiled, unvalidated
+// beyond YAML syntax).
+type RawRule struct {
+	Match  Matcher     `yaml:"match"`
+	Action string      `yaml:"action,omitempty"`
+	Inject *InjectRule `yaml:"inject,omitempty"`
+}
+
+// RawRules is the top-level rules.yaml document.
 type RawRules struct {
-	Rules []RawRule `yaml:"rules"`
+	DefaultAction string    `yaml:"default_action,omitempty"`
+	Rules         []RawRule `yaml:"rules"`
 }
 
 // LoadRules reads rules.yaml from path. If the file does not exist, it
